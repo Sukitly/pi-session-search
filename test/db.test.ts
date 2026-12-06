@@ -292,4 +292,25 @@ describe("db and indexer", () => {
     expect(convRows).toHaveLength(0);
     expect(toolRows).toHaveLength(2);
   });
+
+  it("indexes multi-batch cold sessions accurately through the bounded concurrent pipeline", async () => {
+    for (let i = 0; i < 15; i++) {
+      const id = `batch-${String(i).padStart(2, "0")}`;
+      await temp.write(
+        `2026-05-${String(i + 1).padStart(2, "0")}_${id}.jsonl`,
+        sessionFile([
+          header(
+            id,
+            temp.path,
+            `2026-05-${String(i + 1).padStart(2, "0")}T00:00:00.000Z`,
+          ),
+          userLine(`Session prompt number ${i}`),
+        ]),
+      );
+    }
+
+    const res = await syncIndex(scope);
+    expect(res.updated).toBe(15);
+    expect(listAllSessionMetas(res.db!, scope)).toHaveLength(15);
+  });
 });

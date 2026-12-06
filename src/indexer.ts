@@ -8,6 +8,7 @@ import { encodeTokensForFts } from "./tokenizer";
 import type { SessionScope } from "./types";
 
 const TAIL_SAMPLE_BYTES = 64;
+const PARSE_CONCURRENCY = 6;
 
 interface ExistingSessionRow {
   path: string;
@@ -214,20 +215,26 @@ async function runSyncIndexInternal(
   let updated = 0;
   const total = toProcess.length;
 
-  for (const job of toProcess) {
+  interface PreparedFileJob {
+    file: SessionFileInfo;
+    existing?: ExistingSessionRow;
+    mode: "full" | "append";
+    status: "ok" | "invalid" | "unreadable" | "aborted";
+    parsed?: Awaited<ReturnType<typeof parseSessionIncremental>>;
+    encodedTokens?: string[];
+    tailFingerprint?: string;
+  }
+
+  const prepareFileJob = async (job: {
+    file: SessionFileInfo;
+    existing?: ExistingSessionRow;
+  }): Promise<PreparedFileJob> => {
+    const { file, existing } = job;
     if (signal.aborted) {
-      return {
-        db,
-        scanned: processed,
-        updated,
-        deleted: deletedCount,
-        aborted: true,
-      };
+      return { file, existing, mode: "full", status: "aborted" };
     }
 
-    const { file, existing } = job;
     let mode: "full" | "append" = "full";
-
     if (
       existing &&
       existing.indexed_offset > 0 &&
@@ -278,36 +285,15 @@ async function runSyncIndexInternal(
         signal,
       });
     } catch {
-      processed++;
-      emitProgress({ processed, total, changed: updated });
-      continue;
+      return { file, existing, mode, status: "unreadable" };
     }
 
     if (parsed.aborted || signal.aborted) {
-      return {
-        db,
-        scanned: processed,
-        updated,
-        deleted: deletedCount,
-        aborted: true,
-      };
+      return { file, existing, mode, status: "aborted" };
     }
 
     if (parsed.state.id === undefined) {
-      if (existing) {
-        db.exec("BEGIN IMMEDIATE TRANSACTION;");
-        try {
-          deleteSessionRows(db, file.path);
-          db.exec("COMMIT;");
-          deletedCount++;
-        } catch {
-          db.exec("ROLLBACK;");
-        }
-      }
-      processed++;
-      emitProgress({ processed, total, changed: updated });
-      await yieldEventLoop();
-      continue;
+      return { file, existing, mode, status: "invalid", parsed };
     }
 
     let tailFingerprint = "";
@@ -317,66 +303,133 @@ async function runSyncIndexInternal(
       tailFingerprint = "";
     }
 
-    const createdAt = parsed.state.createdAt ?? file.mtimeMs;
-    const modifiedAt = parsed.state.lastActivity ?? createdAt;
-    const title = parsed.state.title || "(no messages)";
+    const encodedTokens = parsed.messages.map((msg) =>
+      encodeTokensForFts(msg.text),
+    );
 
-    db.exec("BEGIN IMMEDIATE TRANSACTION;");
-    try {
-      if (mode === "full" && existing) {
-        deleteSessionRows(db, file.path);
-      }
+    return {
+      file,
+      existing,
+      mode,
+      status: "ok",
+      parsed,
+      encodedTokens,
+      tailFingerprint,
+    };
+  };
 
-      upsertSessionStmt.run(
-        file.path,
-        parsed.state.id,
-        parsed.state.cwd,
-        parsed.state.name ?? null,
-        title,
-        parsed.state.parentSession ?? null,
-        parsed.state.summary ?? null,
-        createdAt,
-        modifiedAt,
-        parsed.state.conversationCount,
-        file.size,
-        file.ino,
-        file.mtimeMs,
-        parsed.nextOffset,
-        tailFingerprint,
-        parsed.nextSeq,
-      );
-
-      for (const msg of parsed.messages) {
-        const res = insertMessageStmt.run(
-          file.path,
-          parsed.state.id,
-          msg.seq,
-          msg.entryId,
-          msg.parentId ?? null,
-          msg.role,
-          msg.timestamp,
-          msg.text,
-        );
-        const rowid = Number(res.lastInsertRowid);
-        const tokens = encodeTokensForFts(msg.text);
-        if (tokens !== "") {
-          if (isToolRole(msg.role)) {
-            insertToolsFtsStmt.run(rowid, tokens);
-          } else {
-            insertConvFtsStmt.run(rowid, tokens);
-          }
-        }
-      }
-
-      db.exec("COMMIT;");
-      updated++;
-    } catch (error) {
-      db.exec("ROLLBACK;");
-      throw error;
+  for (let i = 0; i < toProcess.length; i += PARSE_CONCURRENCY) {
+    if (signal.aborted) {
+      return {
+        db,
+        scanned: processed,
+        updated,
+        deleted: deletedCount,
+        aborted: true,
+      };
     }
 
-    processed++;
-    emitProgress({ processed, total, changed: updated });
+    const batch = toProcess.slice(i, i + PARSE_CONCURRENCY);
+    const preparedBatch = await Promise.all(batch.map(prepareFileJob));
+
+    for (const item of preparedBatch) {
+      if (item.status === "aborted" || signal.aborted) {
+        return {
+          db,
+          scanned: processed,
+          updated,
+          deleted: deletedCount,
+          aborted: true,
+        };
+      }
+
+      if (item.status === "unreadable") {
+        processed++;
+        emitProgress({ processed, total, changed: updated });
+        continue;
+      }
+
+      if (item.status === "invalid") {
+        if (item.existing) {
+          db.exec("BEGIN IMMEDIATE TRANSACTION;");
+          try {
+            deleteSessionRows(db, item.file.path);
+            db.exec("COMMIT;");
+            deletedCount++;
+          } catch {
+            db.exec("ROLLBACK;");
+          }
+        }
+        processed++;
+        emitProgress({ processed, total, changed: updated });
+        continue;
+      }
+
+      const parsed = item.parsed!;
+      const encodedTokens = item.encodedTokens!;
+      const createdAt = parsed.state.createdAt ?? item.file.mtimeMs;
+      const modifiedAt = parsed.state.lastActivity ?? createdAt;
+      const title = parsed.state.title || "(no messages)";
+
+      db.exec("BEGIN IMMEDIATE TRANSACTION;");
+      try {
+        if (item.mode === "full" && item.existing) {
+          deleteSessionRows(db, item.file.path);
+        }
+
+        upsertSessionStmt.run(
+          item.file.path,
+          parsed.state.id!,
+          parsed.state.cwd,
+          parsed.state.name ?? null,
+          title,
+          parsed.state.parentSession ?? null,
+          parsed.state.summary ?? null,
+          createdAt,
+          modifiedAt,
+          parsed.state.conversationCount,
+          item.file.size,
+          item.file.ino,
+          item.file.mtimeMs,
+          parsed.nextOffset,
+          item.tailFingerprint ?? "",
+          parsed.nextSeq,
+        );
+
+        for (let mIdx = 0; mIdx < parsed.messages.length; mIdx++) {
+          const msg = parsed.messages[mIdx]!;
+          const res = insertMessageStmt.run(
+            item.file.path,
+            parsed.state.id!,
+            msg.seq,
+            msg.entryId,
+            msg.parentId ?? null,
+            msg.role,
+            msg.timestamp,
+            msg.text,
+          );
+          const rowid = Number(res.lastInsertRowid);
+          const tokens = encodedTokens[mIdx] ?? "";
+          if (tokens !== "") {
+            if (isToolRole(msg.role)) {
+              insertToolsFtsStmt.run(rowid, tokens);
+            } else {
+              insertConvFtsStmt.run(rowid, tokens);
+            }
+          }
+        }
+
+        db.exec("COMMIT;");
+        updated++;
+      } catch (error) {
+        db.exec("ROLLBACK;");
+        throw error;
+      }
+
+      processed++;
+      emitProgress({ processed, total, changed: updated });
+    }
+
     await yieldEventLoop();
   }
 

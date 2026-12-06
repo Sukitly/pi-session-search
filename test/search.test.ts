@@ -495,6 +495,28 @@ describe("searchSessions and readSessionWindow", () => {
     expect(crossTurn.matches.map((m) => m.session.id)).toEqual(["cross"]);
     expect(crossTurn.matches[0]!.matches).toHaveLength(2);
 
+    // Cross-turn query mixing a regular token and a pure-punctuation token
+    await dir.write(
+      "cross-punct.jsonl",
+      sessionFile([
+        header("cross-punct", "/project", "2026-06-02T00:00:00.000Z"),
+        userLine("Checking Ghostty config", "2026-06-02T00:01:00.000Z"),
+        assistantLine(
+          "Strict equality uses === here.",
+          [],
+          "2026-06-02T00:02:00.000Z",
+        ),
+      ]),
+    );
+    const { db: db2 } = await syncIndex(scope);
+    const crossPunct = await searchSessions(db2!, scope, {
+      query: parseQuery("Ghostty ==="),
+    });
+    expect(crossPunct.matches.map((m) => m.session.id)).toEqual([
+      "cross-punct",
+    ]);
+    expect(crossPunct.matches[0]!.matches).toHaveLength(2);
+
     // Compaction & branch summaries are searchable by default and via role="summary"
     const summaryHit = await searchSessions(db!, scope, {
       query: parseQuery("Alacritty profiling"),
@@ -503,12 +525,12 @@ describe("searchSessions and readSessionWindow", () => {
     expect(summaryHit.matches.map((m) => m.session.id)).toEqual(["cross"]);
     expect(summaryHit.matches[0]!.matches[0]!.message.role).toBe("summary");
 
-    // excludeSessionPath omits the active session
-    const excluded = await searchSessions(db!, scope, {
+    // excludeSessionPath omits the active session while keeping other matches
+    const excluded = await searchSessions(db2!, scope, {
       query: parseQuery("Ghostty"),
       excludeSessionPath: crossPath,
     });
-    expect(excluded.matches).toHaveLength(0);
+    expect(excluded.matches.map((m) => m.session.id)).toEqual(["cross-punct"]);
   });
 
   it.skipIf(!hasRipgrep())(

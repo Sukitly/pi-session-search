@@ -808,12 +808,149 @@ async function searchRegexOverMessages(
 // Stage 2: Cross-Turn Multi-Term Session Intersection Fallback
 // ---------------------------------------------------------------------------
 
-interface CrossTurnTermCandidate {
-  sessionMeta: SessionMeta;
-  message: SessionMessage;
-  ranges: MatchRange[];
-  hitCount: number;
-  rank: number;
+function buildTermSessionPathSql(
+  term: string,
+  roles: readonly MessageRole[],
+  isLast: boolean,
+  prefixLastToken: boolean,
+  filterClause: string,
+  baseFilterParams: readonly (string | number)[],
+): { sql: string; params: Array<string | number> } {
+  const single = buildSingleTermFtsClause(term, {
+    prefixLastToken: prefixLastToken && isLast,
+  });
+
+  if (!single.matchClause) {
+    return {
+      sql: `
+        SELECT DISTINCT m.session_path
+        FROM messages m
+        JOIN sessions s ON s.path = m.session_path
+        WHERE m.content LIKE ? ESCAPE '\\'${filterClause}
+      `,
+      params: [`%${escapeSqlLike(term)}%`, ...baseFilterParams],
+    };
+  }
+
+  const wantConv = roles.some((r) => !isToolRole(r));
+  const wantTools = roles.some((r) => isToolRole(r));
+
+  const ftsBranch = (ftsTable: "conversation_fts" | "tools_fts") => `
+    SELECT m.session_path
+    FROM ${ftsTable}
+    JOIN messages m ON m.rowid = ${ftsTable}.rowid
+    JOIN sessions s ON s.path = m.session_path
+    WHERE ${ftsTable}.tokens MATCH ?${filterClause}
+  `;
+
+  if (wantConv && wantTools) {
+    return {
+      sql: `
+        SELECT DISTINCT session_path FROM (
+          ${ftsBranch("conversation_fts")}
+          UNION
+          ${ftsBranch("tools_fts")}
+        )
+      `,
+      params: [
+        single.matchClause,
+        ...baseFilterParams,
+        single.matchClause,
+        ...baseFilterParams,
+      ],
+    };
+  }
+
+  const targetTable = wantTools ? "tools_fts" : "conversation_fts";
+  return {
+    sql: `SELECT DISTINCT session_path FROM (${ftsBranch(targetTable)})`,
+    params: [single.matchClause, ...baseFilterParams],
+  };
+}
+
+function findBestTermMatchInSession(
+  db: DatabaseSync,
+  sessionPath: string,
+  term: string,
+  caseSensitive: boolean,
+  isLast: boolean,
+  prefixLastToken: boolean,
+  roles: readonly MessageRole[],
+  filterClause: string,
+  baseFilterParams: readonly (string | number)[],
+):
+  | {
+      message: SessionMessage;
+      ranges: MatchRange[];
+      hitCount: number;
+      rank: number;
+    }
+  | undefined {
+  const single = buildSingleTermFtsClause(term, {
+    prefixLastToken: prefixLastToken && isLast,
+  });
+
+  let rows: JoinedMessageRow[];
+  const sessionFilterClause = ` AND m.session_path = ?${filterClause}`;
+  const sessionFilterParams: Array<string | number> = [
+    sessionPath,
+    ...baseFilterParams,
+  ];
+
+  if (single.matchClause) {
+    const { cteSql, params: cteParams } = buildFtsHitsCte(
+      roles,
+      single.matchClause,
+      sessionFilterClause,
+      sessionFilterParams,
+    );
+    rows = db
+      .prepare(
+        `${cteSql}
+         SELECT * FROM hits
+         ORDER BY rank ASC, seq ASC
+         LIMIT 50`,
+      )
+      .all(...cteParams) as unknown as JoinedMessageRow[];
+  } else {
+    rows = db
+      .prepare(
+        `SELECT m.rowid, m.session_path, m.session_id, m.seq, m.entry_id, m.parent_id,
+                m.role, m.timestamp, m.content,
+                s.id AS s_id, s.cwd AS s_cwd, s.name AS s_name, s.title AS s_title,
+                s.parent_session AS s_parent_session, s.summary AS s_summary,
+                s.created_at AS s_created_at, s.modified_at AS s_modified_at,
+                s.message_count AS s_message_count,
+                0 AS rank
+         FROM messages m
+         JOIN sessions s ON s.path = m.session_path
+         WHERE m.content LIKE ? ESCAPE '\\'${sessionFilterClause}
+         ORDER BY m.seq ASC
+         LIMIT 50`,
+      )
+      .all(
+        `%${escapeSqlLike(term)}%`,
+        ...sessionFilterParams,
+      ) as unknown as JoinedMessageRow[];
+  }
+
+  for (const row of rows) {
+    const hit = literalHits(
+      row.content,
+      term,
+      caseSensitive,
+      MAX_RANGES_PER_DOCUMENT,
+    );
+    if (hit.total === 0 || hit.ranges.length === 0) continue;
+    return {
+      message: rowToSessionMessage(row),
+      ranges: hit.ranges,
+      hitCount: hit.total,
+      rank: row.rank ?? 0,
+    };
+  }
+
+  return undefined;
 }
 
 function searchCrossTurnSessions(
@@ -849,132 +986,97 @@ function searchCrossTurnSessions(
   const filterClause =
     conditions.length > 0 ? ` AND ${conditions.join(" AND ")}` : "";
 
-  const perTermSessionHits: Array<Map<string, CrossTurnTermCandidate>> = [];
+  // Compute the exact full session intersection inside SQLite (no arbitrary
+  // per-term row limit that could drop older sessions matched by common terms),
+  // supporting both FTS5 terms and pure punctuation LIKE terms.
+  const intersectBranches: string[] = [];
+  const intersectParams: Array<string | number> = [];
 
   for (let i = 0; i < terms.length; i++) {
-    const term = terms[i]!;
-    const isLast = i === terms.length - 1;
-    const single = buildSingleTermFtsClause(term, {
-      prefixLastToken: prefixLastToken && isLast,
-    });
-    if (!single.matchClause) {
-      return { matches: [], extraCount: 0 };
-    }
-
-    const { cteSql, params: cteParams } = buildFtsHitsCte(
+    const branch = buildTermSessionPathSql(
+      terms[i]!,
       roles,
-      single.matchClause,
+      i === terms.length - 1,
+      prefixLastToken,
       filterClause,
       baseFilterParams,
     );
-
-    const sql = `
-      ${cteSql},
-      ranked AS (
-        SELECT
-          h.*,
-          ROW_NUMBER() OVER (
-            PARTITION BY h.session_path
-            ORDER BY h.rank ASC, h.seq ASC
-          ) AS msg_rn
-        FROM hits h
-      )
-      SELECT *
-      FROM ranked
-      WHERE msg_rn <= 3
-      ORDER BY rank ASC
-      LIMIT 400
-    `;
-
-    const rows = db
-      .prepare(sql)
-      .all(...cteParams) as unknown as JoinedMessageRow[];
-    const termMap = new Map<string, CrossTurnTermCandidate>();
-
-    for (const row of rows) {
-      if (excludedPaths.has(row.session_path)) continue;
-      if (termMap.has(row.session_path)) continue;
-
-      const hit = literalHits(
-        row.content,
-        term,
-        caseSensitive,
-        MAX_RANGES_PER_DOCUMENT,
-      );
-      if (hit.total === 0 || hit.ranges.length === 0) continue;
-
-      termMap.set(row.session_path, {
-        sessionMeta: rowToMetaFromJoined(row),
-        message: rowToSessionMessage(row),
-        ranges: hit.ranges,
-        hitCount: hit.total,
-        rank: row.rank ?? 0,
-      });
-    }
-
-    if (termMap.size === 0) {
-      return { matches: [], extraCount: 0 };
-    }
-    perTermSessionHits.push(termMap);
+    intersectBranches.push(branch.sql);
+    intersectParams.push(...branch.params);
   }
 
-  // Intersect sessions matched across every individual term.
-  const [firstMap, ...restMaps] = perTermSessionHits;
-  if (!firstMap) return { matches: [], extraCount: 0 };
+  const candidateSessionRows = db
+    .prepare(
+      `WITH matched_paths AS (
+         ${intersectBranches.join("\nINTERSECT\n")}
+       )
+       SELECT s.path, s.id, s.cwd, s.name, s.title, s.parent_session, s.summary,
+              s.created_at, s.modified_at, s.message_count
+       FROM matched_paths mp
+       JOIN sessions s ON s.path = mp.session_path
+       ORDER BY s.modified_at DESC`,
+    )
+    .all(...intersectParams) as unknown as SessionRow[];
 
-  const intersected: Array<{
+  const verified: Array<{
     score: number;
     modified: number;
     sessionMatch: SessionMatch;
   }> = [];
 
-  for (const [sessionPath, firstCandidate] of firstMap.entries()) {
-    const termCandidates: CrossTurnTermCandidate[] = [firstCandidate];
+  for (const sessionRow of candidateSessionRows) {
+    if (excludedPaths.has(sessionRow.path)) continue;
+
+    const bySeq = new Map<number, DocumentMatch>();
+    let score = 0;
     let matchedAll = true;
 
-    for (const otherMap of restMaps) {
-      const candidate = otherMap.get(sessionPath);
-      if (!candidate) {
+    for (let i = 0; i < terms.length; i++) {
+      const hit = findBestTermMatchInSession(
+        db,
+        sessionRow.path,
+        terms[i]!,
+        caseSensitive,
+        i === terms.length - 1,
+        prefixLastToken,
+        roles,
+        filterClause,
+        baseFilterParams,
+      );
+      if (!hit) {
         matchedAll = false;
         break;
       }
-      termCandidates.push(candidate);
-    }
-
-    if (!matchedAll) continue;
-
-    // Deduplicate messages if two terms hit the same seq, merging their ranges.
-    const bySeq = new Map<number, DocumentMatch>();
-    let score = 0;
-
-    for (const tc of termCandidates) {
-      score += tc.rank;
-      const existing = bySeq.get(tc.message.seq);
+      score += hit.rank;
+      const existing = bySeq.get(hit.message.seq);
       if (existing) {
         existing.ranges = mergeRanges(
-          [...existing.ranges, ...tc.ranges],
+          [...existing.ranges, ...hit.ranges],
           MAX_RANGES_PER_DOCUMENT,
         );
-        existing.hitCount += tc.hitCount;
+        existing.hitCount += hit.hitCount;
       } else {
-        bySeq.set(tc.message.seq, {
-          message: tc.message,
-          ranges: tc.ranges,
-          hitCount: tc.hitCount,
+        bySeq.set(hit.message.seq, {
+          message: hit.message,
+          ranges: hit.ranges,
+          hitCount: hit.hitCount,
         });
       }
     }
+
+    if (!matchedAll) continue;
 
     const sortedDocs = Array.from(bySeq.values())
       .sort((a, b) => a.message.seq - b.message.seq)
       .slice(0, filterOptions.maxMatchesPerSession);
     const totalHits = sortedDocs.reduce((sum, dm) => sum + dm.hitCount, 0);
+    const meta = rowToSessionMeta(sessionRow);
 
-    intersected.push({
+    verified.push({
       score,
-      modified: firstCandidate.sessionMeta.modified,
+      modified: meta.modified,
       sessionMatch: {
-        session: firstCandidate.sessionMeta,
+        session: meta,
         matches: sortedDocs,
         hitCount: totalHits,
         capped: bySeq.size > filterOptions.maxMatchesPerSession,
@@ -982,14 +1084,14 @@ function searchCrossTurnSessions(
     });
   }
 
-  intersected.sort((a, b) => a.score - b.score || b.modified - a.modified);
+  verified.sort((a, b) => a.score - b.score || b.modified - a.modified);
 
-  const chosen = intersected
+  const chosen = verified
     .slice(0, filterOptions.neededSessions)
     .map((item) => item.sessionMatch);
   const extraCount = Math.max(
     0,
-    intersected.length - filterOptions.neededSessions,
+    verified.length - filterOptions.neededSessions,
   );
   return { matches: chosen, extraCount };
 }

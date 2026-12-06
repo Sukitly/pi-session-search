@@ -68,7 +68,7 @@ pi -e /path/to/pi-session-search
 ## What is Indexed
 
 - Current-project sessions matching Pi's `/resume` scope (custom `--session-dir` filters by normalized header `cwd`).
-- `user`, `assistant`, `summary` (`compaction` and `branch_summary`), `tool_call`, and `tool_result` messages (excluding `system` prompt entries, `thinking` blocks, base64 images, and self-search tool echo; oversized tool payloads are capped at 4,000 chars).
+- `user`, `assistant`, `summary` (`compaction` and `branch_summary`), `tool_call`, and `tool_result` messages (excluding `system` prompt entries, `custom_message` extension injections, `thinking` blocks, base64 images, and self-search tool echo; oversized tool payloads are capped at 4,000 chars).
 - `/rs` and default `sessions_search` / `sessions_read` cover `user`, `assistant`, and `summary` messages only. Pass `includeTools: true` or an explicit `role` filter to inspect tool trajectories.
 - Every branch in the session file is indexed; `sessions_read` supports `branchOnly: true` to follow `parentId` links across non-message tree entries and exclude abandoned `/tree` branches.
 - All operations over `.jsonl` files are read-only. The local cache (`.session-search.db`) can be deleted at any time and rebuilds automatically.
