@@ -239,6 +239,32 @@ describe("SessionSearchView", () => {
     expect(regex.text()).toContain("Invalid pattern: unclosed group");
   });
 
+  it("renders a dimmed summary preview line when the selected session has a compaction summary", async () => {
+    const withSummary = sessions().map((s, idx) =>
+      idx === 0
+        ? {
+            ...s,
+            summary: "## Goal\nFix React useEffect infinite loop in app.tsx.",
+          }
+        : s,
+    );
+
+    const emptyQuery = createView();
+    emptyQuery.view.setSessions(withSummary);
+    expect(emptyQuery.text(100)).toContain(
+      "sum  Goal Fix React useEffect infinite loop in app.tsx.",
+    );
+
+    const activeQuery = createView({ initialQuery: "useeffect" });
+    activeQuery.view.setSessions(withSummary);
+    await activeQuery.settle();
+    const lines = activeQuery.view.render(60);
+    expect(lines.some((line) => line.includes("sum  Goal"))).toBe(true);
+    for (const line of lines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(60);
+    }
+  });
+
   it("keeps rendered lines within the viewport width", async () => {
     const h = createView({ initialQuery: "use" });
     h.view.setSessions(sessions());

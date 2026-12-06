@@ -12,6 +12,7 @@ import {
 import { RipgrepError, RipgrepUnavailableError } from "./ripgrep";
 import {
   buildSnippet,
+  formatSummaryPreview,
   type ParsedQuery,
   parseQuery,
   REGEX_PREFIX,
@@ -387,12 +388,28 @@ export class SessionSearchView implements Component, Focusable {
 
   private renderPreview(width: number): string[] {
     if (this.listNotice()) return [];
-    const selected = this.rows[this.selectedIndex]?.match;
-    if (!selected || selected.matches.length === 0) return [];
-    const lines = selected.matches
-      .slice(0, PREVIEW_SNIPPETS)
+    const row = this.rows[this.selectedIndex];
+    if (!row) return [];
+    const summaryText = formatSummaryPreview(row.session.summary);
+    const selected = row.match;
+
+    if (!selected || selected.matches.length === 0) {
+      if (!summaryText) return [];
+      return [this.renderSummaryLine(summaryText, width)];
+    }
+
+    const lines: string[] = [];
+    if (summaryText) {
+      lines.push(this.renderSummaryLine(summaryText, width));
+    }
+
+    const snippetSlots = summaryText ? PREVIEW_SNIPPETS - 1 : PREVIEW_SNIPPETS;
+    const shownSnippets = selected.matches
+      .slice(0, snippetSlots)
       .map((match) => this.renderSnippet(match, width));
-    const hidden = selected.matches.length - lines.length;
+    lines.push(...shownSnippets);
+
+    const hidden = selected.matches.length - shownSnippets.length;
     if (hidden > 0) {
       const indent = " ".repeat(2 + SNIPPET_LABEL_WIDTH + 2);
       lines.push(
@@ -404,6 +421,14 @@ export class SessionSearchView implements Component, Focusable {
     }
     while (lines.length < PREVIEW_LINES) lines.push("");
     return lines;
+  }
+
+  private renderSummaryLine(summaryText: string, width: number): string {
+    const theme = this.theme;
+    const label = "sum".padStart(SNIPPET_LABEL_WIDTH);
+    const line =
+      `  ${theme.fg("dim", label)}  ` + theme.fg("muted", summaryText);
+    return truncateToWidth(line, width, "…");
   }
 
   private renderSnippet(match: DocumentMatch, width: number): string {
