@@ -1,27 +1,25 @@
 # pi-session-search
 
-Full-text session search and resume for **Pi** and **Agents**, backed by SQLite FTS5 with Okapi BM25 ranking.
+Full-text session search, verbatim window reading, read-only SQL querying, and interactive resume for **Pi** (v1.8.0+), backed by SQLite FTS5 with Okapi BM25 ranking and append-only byte-offset incremental indexing.
 
 Provides both:
-1. **`/rs` Command**: An interactive picker for humans to search session transcripts with instant as-you-type response and resume the right session.
-2. **`session_search` Tool**: An extension tool for AI agents to search past session transcripts with BM25 relevance ranking and contextual snippets.
+
+1. **`/rs` Command**: Interactive TUI picker for humans to search current-project session transcripts as you type and resume the selected session.
+2. **Agent Tools**: Four composable read-only tools (`sessions_list`, `sessions_search`, `sessions_read`, `sessions_query`) with TypeBox `outputSchema`, `structuredContent` for codemode, and parallel execution mode.
 
 ---
 
 ## Features
 
-- **Okapi BM25 Relevance**: Ranks sessions by term frequency saturation and document length normalization, so the most relevant conversations appear first.
-- **Sub-millisecond Search**: Powered by SQLite FTS5 with bi-gram CJK tokenization; typing in the picker responds in `< 2ms` even over hundreds of session files.
-- **Zero External Dependencies**: Built entirely on Node 22.5+ standard `node:sqlite`. Zero native C build steps, zero npm runtime dependencies.
-- **Self-Healing Derived Cache**: The index (`.session-search.db`) lives inside the session directory, updates incrementally by file `mtime`, and can be deleted at any time without data loss.
-- **CJK Bi-Gram Tokenization**: Combines `Intl.Segmenter` with adjacent Han character bi-grams to eliminate false-positive substring matches in Chinese text.
-- **Regex Fallback**: Supports `re:<pattern>` with ripgrep syntax for exact pattern matching when needed.
+- **True Okapi BM25 Ranking**: Frequency-preserving, order-preserving tokenization into SQLite FTS5 (`content='', contentless_delete=1`) with session-level aggregation.
+- **Exact CJK + Code Matching**: Ordered CJK bi-grams with trailing-character coverage for 100% single-char recall and contiguous multi-char phrase matching, paired with exact post-verification for smart case sensitivity and punctuation/code literals (`src/db.ts`, `C++`, `===`).
+- **Append-Only Byte-Offset Indexing**: Tracks `indexed_offset`, inode, and tail fingerprint so active sessions append only newly written bytes without deleting or re-parsing prior history.
+- **Zero External Runtime Dependencies**: Uses Node 22.5+ built-in `node:sqlite`. Optional `rg` (ripgrep) enables `re:<pattern>` regex queries.
+- **Strict Current-Project Isolation**: Unified scope resolution across `/rs`, search, window reads, and read-only SQL (enforced via shadowing `TEMP VIEW` + `PRAGMA query_only = ON` on custom `--session-dir`).
 
 ---
 
 ## Install
-
-Install directly from Git into Pi:
 
 ```sh
 pi install git:github.com/Sukitly/pi-session-search
@@ -33,17 +31,7 @@ Or from a local checkout:
 pi install /path/to/pi-session-search
 ```
 
-Or add to your `~/.pi/agent/settings.json`:
-
-```json
-{
-  "packages": [
-    "git:github.com/Sukitly/pi-session-search"
-  ]
-}
-```
-
-Or try it without installing:
+Or try without installing:
 
 ```sh
 pi -e /path/to/pi-session-search
@@ -57,65 +45,40 @@ pi -e /path/to/pi-session-search
 
 ```
 /rs            open the picker with every session in the current project, newest first
-/rs <query>    open it with a query already applied
+/rs <query>    open the picker with an initial query
 ```
 
-- Type to search. The list and the preview update instantly as you type.
-- `re:<pattern>` switches to regex mode (ripgrep syntax).
-- `↑` `↓` move between sessions, `Enter` resumes the selected session, `Esc` cancels.
-- The preview shows matching messages of the selected session with query terms highlighted.
+- Type to search with trailing prefix matching (`useEff` matches `useEffect`).
+- Smart case: uppercase characters enforce case-sensitive matching.
+- `re:<pattern>` switches to ripgrep regex mode.
+- `↑` `↓` move between sessions, `Enter` resumes via `ctx.switchSession()`, `Esc` cancels.
 
-### Agent Tool (`session_search`)
+### Agent Tools
 
-When installed, AI agents can search historical session transcripts programmatically via the `session_search` tool:
-
-```json
-{
-  "query": "SQLite FTS5",
-  "limit": 5
-}
-```
-
-Returns structured JSON with hit counts, timestamps, and contextual snippets (`[matchText]`).
+| Tool              | Purpose                                                                                    | Key Parameters                                                                                                                           |
+| ----------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `sessions_list`   | List sessions in current project scope                                                     | `limit`, `offset`, `since`, `until`                                                                                                      |
+| `sessions_search` | BM25 / `re:` regex search with `seq`, `entryId`, timestamps, snippets, optional `fullText` | `query`, `sessionId`, `role`, `includeTools`, `since`, `until`, `limit`, `maxMatchesPerSession`, `snippetContext`, `includeFullText`     |
+| `sessions_read`   | Read verbatim message windows from a session                                               | `sessionId`, `fromSeq`, `toSeq`, `aroundEntryId`, `before`, `after`, `limit`, `role`, `includeTools`, `branchOnly`, `maxCharsPerMessage` |
+| `sessions_query`  | Run read-only SQLite `SELECT` / `WITH` / `EXPLAIN` queries over `sessions` and `messages`  | `sql`, `limit`, `maxCellChars`                                                                                                           |
 
 ---
 
-## What is Searched
+## What is Indexed
 
-- The same sessions `/resume` shows for the current folder: the project's session directory. With a custom `--session-dir`, sessions are filtered by the cwd in their header, as pi does. Rows are ordered by BM25 relevance score when searching, or by last activity when query is empty.
-- User and assistant message text only. Thinking blocks, tool calls, tool results, compaction summaries, and extension messages are never matched.
-- Every message in the file, including messages left on branches you navigated away from with `/fork` or `/tree`.
-- Search is read-only. Session files are never modified and nothing is sent anywhere.
-
----
-
-## Architecture & Caching
-
-- When you search in a project, a local SQLite FTS5 database (`.session-search.db`) is initialized inside that project's session directory.
-- **Incremental Sync**: Before each query, file timestamps (`mtime`) are checked. Only added or modified `.jsonl` files are re-indexed (< 1ms when unchanged).
-- **Stateless & Derived**: The database is purely a local build artifact. It is never committed to Git and can be deleted at any time; it will automatically rebuild on the next search.
+- Current-project sessions matching Pi's `/resume` scope (custom `--session-dir` filters by normalized header `cwd`).
+- `user`, `assistant`, `tool_call`, and `tool_result` messages (excluding `system` prompt entries, `thinking` blocks, and base64 images; oversized tool payloads are capped at 16,000 chars).
+- `/rs` and default `sessions_search` / `sessions_read` cover `user` and `assistant` messages only. Pass `includeTools: true` or an explicit `role` filter to inspect tool trajectories.
+- Every branch in the session file is indexed; `sessions_read` supports `branchOnly: true` to follow `parentId` links across non-message tree entries and exclude abandoned `/tree` branches.
+- All operations over `.jsonl` files are read-only. The local cache (`.session-search.db`) can be deleted at any time and rebuilds automatically.
 
 ---
 
 ## Requirements
 
 - **Node.js >= 22.5.0** (provides built-in `node:sqlite`).
-- Pi in interactive mode.
+- **Pi >= 1.8.0**.
 - ripgrep (`rg`) on `PATH` (optional, only needed for `re:` regex queries).
-
----
-
-## Performance
-
-Measured on a project with 327 sessions totalling ~210 MB of JSONL:
-
-| Action | Time |
-| --- | --- |
-| Initial full index build (327 files) | ~1.9 s (one-off) |
-| Open picker (list all sessions) | < 2 ms |
-| Keyword search (`useEffect`, `网吧`) | 1 ~ 2 ms |
-| Incremental sync check (no changes) | < 1 ms |
-| Regex fallback query (`re:D[0-9]+`) | ~100 ms |
 
 ---
 
@@ -125,18 +88,24 @@ Requires Bun and Pi.
 
 ```sh
 bun install --ignore-scripts
+bun run format    # Apply Biome formatting and lint fixes
 bun run lint      # TypeScript and Biome checks
 bun run test      # Vitest unit tests
-bun run format    # Apply Biome fixes
 ```
 
 Entry point: `extensions/pi-session-search.ts`. Implementation in `src/`:
-- `db.ts`: SQLite FTS5 inverted index, Bi-gram tokenization & BM25 ranking.
-- `tool.ts`: Agent `session_search` tool definition.
-- `command.ts`: `/rs` command registration and controller.
+
+- `types.ts`: Domain types and TypeBox input/output schemas.
+- `sessions.ts`: Unified project scope resolution, path normalization, and file listing.
+- `parser.ts`: Streaming byte-offset JSONL parser and full tree parent map reader.
+- `tokenizer.ts`: Frequency/order-preserving tokenizer and FTS5 query builder.
+- `db.ts`: SQLite schema v2 management, connection lifecycle, and scoped read-only SQL runner.
+- `indexer.ts`: Async append-only incremental index synchronizer.
+- `search.ts`: Unified listing, BM25 + exact verification search, regex fallback, and verbatim window reader.
+- `ripgrep.ts`: Ripgrep subprocess wrapper for `re:` regex queries.
+- `tool.ts`: Pi 1.8.0 tool definitions (`sessions_list`, `sessions_search`, `sessions_read`, `sessions_query`).
+- `command.ts`: `/rs` command orchestration with throttled background sync.
 - `ui.ts`: Interactive TUI picker component.
-- `search.ts`: Query parsing and ripgrep fallback.
-- `sessions.ts`: Session directory and header resolution.
 
 ---
 

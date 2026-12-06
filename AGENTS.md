@@ -9,14 +9,15 @@
 
 ## Project Invariants
 
-- The user-facing command is `/rs` (resume with search); the agent-facing tool is `session_search`.
-- Follow pi's current-project session scope. Do not scan the entire machine or silently include other projects.
-- Search user and assistant message text. Exclude thinking, tool calls, and tool results.
-- BM25 ranking via SQLite FTS5 is the default. Regex (`re:`) is supported as ripgrep fallback.
-- Group results by session and include matching snippets, not only the first message.
-- Resume the selected existing session through pi's supported API. Do not create a replacement session.
-- Search is read-only. Do not rewrite session files or send their contents to external services.
-- Search uses a local derived SQLite FTS5 index inside the session directory with incremental mtime updates.
+- The user-facing command is `/rs` (resume with search).
+- The agent-facing tools are `sessions_list`, `sessions_search`, `sessions_read`, and `sessions_query`, targeting Pi 1.8.0 (`defineTool`, `outputSchema`, `structuredContent`, `annotations`, `executionMode: "parallel"`).
+- Follow pi's current-project session scope consistently across `/rs` and all agent tools. Do not scan the entire machine or silently include other projects.
+- Index `user`, `assistant`, `tool_call`, and `tool_result` messages (excluding `system` prompts, `thinking` blocks, and base64 images). `/rs` and default searches cover `user` and `assistant` only; agent tools can opt into tool trajectories with `includeTools: true` or explicit `role` filters.
+- SQLite FTS5 (`content='', contentless_delete=1`) with frequency-preserving tokenization and BM25 ranking is the default. Regex (`re:`) runs through ripgrep over indexed message content.
+- Group results by session, preserve untruncated hit counts, and expose `seq`, `entryId`, and timestamps so agents can follow up with verbatim window reads.
+- Resume the selected existing session through pi's supported `ctx.switchSession()` API. Do not create a replacement session.
+- All operations over `.jsonl` session files are strictly read-only. Never rewrite session files or send contents to external services.
+- The local derived SQLite index (`.session-search.db`) lives inside the session directory, updates incrementally by byte offset (`indexed_offset` + inode/tail fingerprint), and can be deleted at any time without data loss.
 - Do not describe planned behavior as implemented in documentation or placeholder UI.
 
 ## Tooling and Code Quality
@@ -25,19 +26,19 @@
 - Install dependencies with `bun install --ignore-scripts`. Do not enable lifecycle scripts without approval.
 - Keep direct dependencies minimal. Review dependency and lockfile changes like source changes.
 - Use strict TypeScript and top-level imports. Avoid `any` and non-erasable TypeScript syntax.
-- Keep `extensions/pi-session-search.ts` focused on registration. Put implementation under `src/` and tests under `test/`.
+- Keep `extensions/pi-session-search.ts` focused on registration and shutdown cleanup. Put implementation under `src/` and tests under `test/`.
 - After code changes, run `bun run lint`.
 - Run `bun run test`. Use Vitest through the package script, not Bun's test runner. ripgrep-backed tests skip when `rg` is missing.
 - Use `bun run format` for explicit formatting and lint fixes. Do not weaken checks to make them pass.
 
 ## Testing Focus
 
-- Current-project isolation and custom session-directory behavior.
-- Message-text extraction, excluded blocks, and session-tree semantics.
-- Literal and regex matching, invalid patterns, and responsiveness.
-- Session grouping, match snippets, and ordering.
-- Empty, malformed, or concurrently updated session files.
-- Cancellation and restoring the selected session through supported pi APIs.
+- Current-project isolation and custom session-directory `filterByCwd` behavior across `/rs`, search, read, and SQL queries.
+- Incremental byte-offset appending, in-place overwrite detection, truncation recovery, and deleted-file cleanup.
+- Frequency-preserving BM25 ranking, smart case sensitivity, code/punctuation literals, CJK single-char/bi-gram/phrase matching, and as-you-type prefix search.
+- Verbatim window reads (`fromSeq`/`toSeq`, `aroundEntryId`, `branchOnly` across non-message tree entries).
+- Read-only SQL validation and shadowing view isolation.
+- Cancellation, UI selection preservation across async refreshes, and restoring the selected session through supported pi APIs.
 
 ## Releasing
 

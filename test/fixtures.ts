@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SessionDocument, SessionMeta } from "../src/types";
+import { closeSessionDatabase } from "../src/db";
+import type { MessageRole, SessionMessage, SessionMeta } from "../src/types";
 
 export const T0 = "2026-01-01T00:00:00.000Z";
 
@@ -12,29 +13,59 @@ export function header(id: string, cwd: string, timestamp = T0): string {
 
 let counter = 0;
 
-function nextId(): string {
+export function nextEntryId(): string {
   counter++;
   return counter.toString(16).padStart(8, "0");
 }
 
-function entry(message: Record<string, unknown>, at: string): string {
+function entry(
+  message: Record<string, unknown>,
+  at: string,
+  options: { id?: string; parentId?: string | null } = {},
+): string {
   return JSON.stringify({
     type: "message",
-    id: nextId(),
-    parentId: null,
+    id: options.id ?? nextEntryId(),
+    parentId: options.parentId ?? null,
     timestamp: at,
     message,
   });
 }
 
-export function userLine(content: unknown, at = T0): string {
-  return entry({ role: "user", content, timestamp: Date.parse(at) }, at);
+export function systemLine(
+  at = T0,
+  options: { id?: string; parentId?: string | null } = {},
+): string {
+  return entry(
+    {
+      role: "system",
+      content: "",
+      sections: { preamble: "System prompt with secret keyword useEffect" },
+      toolsAdded: [],
+      timestamp: Date.parse(at),
+    },
+    at,
+    options,
+  );
+}
+
+export function userLine(
+  content: unknown,
+  at = T0,
+  options: { id?: string; parentId?: string | null } = {},
+): string {
+  return entry(
+    { role: "user", content, timestamp: Date.parse(at) },
+    at,
+    options,
+  );
 }
 
 export function assistantLine(
   text: string,
   extraBlocks: unknown[] = [],
   at = T0,
+  options: { id?: string; parentId?: string | null } = {},
 ): string {
   return entry(
     {
@@ -48,10 +79,10 @@ export function assistantLine(
       timestamp: Date.parse(at),
     },
     at,
+    options,
   );
 }
 
-/** Assistant turn whose only mention of anything is hidden from search. */
 export function hiddenMentionLine(text: string, at = T0): string {
   return entry(
     {
@@ -72,7 +103,11 @@ export function hiddenMentionLine(text: string, at = T0): string {
   );
 }
 
-export function toolCallOnlyLine(argumentsText: string, at = T0): string {
+export function toolCallOnlyLine(
+  argumentsText: string,
+  at = T0,
+  options: { id?: string; parentId?: string | null } = {},
+): string {
   return entry(
     {
       role: "assistant",
@@ -88,27 +123,52 @@ export function toolCallOnlyLine(argumentsText: string, at = T0): string {
       timestamp: Date.parse(at),
     },
     at,
+    options,
   );
 }
 
-export function toolResultLine(text: string, at = T0): string {
+export function toolResultLine(
+  text: string,
+  at = T0,
+  options: {
+    id?: string;
+    parentId?: string | null;
+    toolName?: string;
+    isError?: boolean;
+  } = {},
+): string {
   return entry(
     {
       role: "toolResult",
       toolCallId: "call_1",
-      toolName: "bash",
+      toolName: options.toolName ?? "bash",
       content: [{ type: "text", text }],
-      isError: false,
+      isError: options.isError ?? false,
       timestamp: Date.parse(at),
     },
     at,
+    options,
   );
+}
+
+export function modelChangeLine(
+  at = T0,
+  options: { id?: string; parentId?: string | null } = {},
+): string {
+  return JSON.stringify({
+    type: "model_change",
+    id: options.id ?? nextEntryId(),
+    parentId: options.parentId ?? null,
+    timestamp: at,
+    provider: "anthropic",
+    modelId: "claude-sonnet-4-5",
+  });
 }
 
 export function sessionInfoLine(name: string | undefined): string {
   return JSON.stringify({
     type: "session_info",
-    id: nextId(),
+    id: nextEntryId(),
     parentId: null,
     timestamp: T0,
     name,
@@ -122,6 +182,7 @@ export function sessionFile(lines: string[]): string {
 export interface TempDir {
   path: string;
   write(name: string, content: string, mtimeMs?: number): Promise<string>;
+  append(name: string, content: string, mtimeMs?: number): Promise<string>;
   cleanup(): Promise<void>;
 }
 
@@ -137,15 +198,33 @@ export async function makeTempDir(): Promise<TempDir> {
       }
       return file;
     },
-    cleanup: () => rm(path, { recursive: true, force: true }),
+    async append(name, content, mtimeMs) {
+      const file = join(path, name);
+      await appendFile(file, content, "utf8");
+      if (mtimeMs !== undefined) {
+        await utimes(file, mtimeMs / 1000, mtimeMs / 1000);
+      }
+      return file;
+    },
+    async cleanup() {
+      closeSessionDatabase(path);
+      await rm(path, { recursive: true, force: true });
+    },
   };
 }
 
-export function makeDocument(
-  role: SessionDocument["role"],
+export function makeMessage(
+  role: MessageRole,
   text: string,
-): SessionDocument {
-  return { entryId: nextId(), role, text };
+  seq = 1,
+): SessionMessage {
+  return {
+    seq,
+    entryId: nextEntryId(),
+    role,
+    timestamp: Date.parse(T0),
+    text,
+  };
 }
 
 export function makeSession(
@@ -155,7 +234,9 @@ export function makeSession(
     id: overrides.path,
     cwd: "/project",
     title: "(no messages)",
+    createdAt: Date.parse(T0),
     modified: Date.parse(T0),
+    messageCount: 1,
     ...overrides,
   };
 }

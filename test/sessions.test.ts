@@ -1,140 +1,79 @@
 import { chmod } from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  buildSessionMeta,
-  decodeJsonStringPrefix,
+  MAX_TOOL_TEXT_CHARS,
+  parseSessionIncremental,
+  readSessionParentMap,
+} from "../src/parser";
+import {
   defaultSessionDir,
-  listSessions,
-  parseActivityRecord,
+  listSessionFiles,
+  normalizeCwd,
+  resolveSessionScope,
+  sessionCwdMatches,
 } from "../src/sessions";
-import type { SessionScope } from "../src/types";
 import {
   assistantLine,
-  hasRipgrep,
   header,
   makeTempDir,
+  modelChangeLine,
   sessionFile,
   sessionInfoLine,
+  systemLine,
   T0,
   type TempDir,
+  toolCallOnlyLine,
   toolResultLine,
   userLine,
 } from "./fixtures";
 
-describe("defaultSessionDir", () => {
-  it("encodes the cwd like pi does", () => {
+describe("sessions scope and path utilities", () => {
+  it("encodes default session dir like pi does", () => {
     expect(defaultSessionDir("/Users/me/proj", "/Users/me/.pi/agent")).toBe(
       "/Users/me/.pi/agent/sessions/--Users-me-proj--",
     );
   });
-});
 
-describe("decodeJsonStringPrefix", () => {
-  it("stops at the closing quote and unescapes", () => {
-    expect(decodeJsonStringPrefix('a\\"b\\n中"},"rest')).toBe('a"b\n中');
+  it("normalizes cwd paths and rejects empty header cwd", () => {
+    expect(normalizeCwd("/Users/me/proj/")).toBe("/Users/me/proj");
+    expect(normalizeCwd("")).toBe("");
+    expect(sessionCwdMatches("/Users/me/proj/", "/Users/me/proj")).toBe(true);
+    expect(sessionCwdMatches("", "/Users/me/proj")).toBe(false);
   });
 
-  it("tolerates a cut in the middle of an escape", () => {
-    expect(decodeJsonStringPrefix("abc\\")).toBe("abc");
-    expect(decodeJsonStringPrefix("abc\\u00")).toBe("abc");
-    expect(decodeJsonStringPrefix("abc\\n")).toBe("abc\n");
-  });
-});
+  it("enables filterByCwd only for custom session directories", () => {
+    const defaultScope = resolveSessionScope(
+      "/Users/me/proj",
+      undefined,
+      "/Users/me/.pi/agent",
+    );
+    expect(defaultScope.filterByCwd).toBe(false);
+    expect(defaultScope.sessionDir).toBe(
+      "/Users/me/.pi/agent/sessions/--Users-me-proj--",
+    );
 
-describe("parseActivityRecord", () => {
-  it("splits the timestamp from an optional title body", () => {
-    expect(parseActivityRecord(`${T0}\t"hello`)).toEqual({
-      timestamp: Date.parse(T0),
-      title: "hello",
-    });
-    expect(parseActivityRecord(`${T0}\t`)).toEqual({
-      timestamp: Date.parse(T0),
-    });
-  });
+    const explicitDefault = resolveSessionScope(
+      "/Users/me/proj",
+      defaultScope.sessionDir,
+      "/Users/me/.pi/agent",
+    );
+    expect(explicitDefault.filterByCwd).toBe(false);
 
-  it("rejects records without a tab or with an unparsable time", () => {
-    expect(parseActivityRecord(T0)).toBeUndefined();
-    expect(parseActivityRecord("not a date\t")).toBeUndefined();
-  });
-});
-
-describe("buildSessionMeta", () => {
-  const file = { path: "/s/a.jsonl", mtimeMs: 5 };
-  const line = (lineNumber: number, text: string) => ({
-    path: file.path,
-    lineNumber,
-    text,
-  });
-
-  it("requires a header on line 1", () => {
-    expect(buildSessionMeta(file, [])).toBeUndefined();
-    expect(
-      buildSessionMeta(file, [line(2, header("x", "/p"))]),
-    ).toBeUndefined();
-  });
-
-  it("takes the title from the first user message only", () => {
-    const meta = buildSessionMeta(file, [
-      line(1, header("s", "/p")),
-      line(3, `${T0}\t"first  question`),
-      line(4, `${T0}\t"second`),
-    ]);
-    expect(meta?.title).toBe("first question");
-  });
-
-  it("falls back to a placeholder when no user text was found", () => {
-    const meta = buildSessionMeta(file, [
-      line(1, header("s", "/p")),
-      line(2, `${T0}\t`),
-    ]);
-    expect(meta?.title).toBe("(no messages)");
-  });
-
-  it("keeps the latest name, including an explicit clear", () => {
-    const named = buildSessionMeta(file, [
-      line(1, header("s", "/p")),
-      line(2, sessionInfoLine("old")),
-      line(3, sessionInfoLine("  new  ")),
-    ]);
-    expect(named?.name).toBe("new");
-    const cleared = buildSessionMeta(file, [
-      line(1, header("s", "/p")),
-      line(2, sessionInfoLine("old")),
-      line(3, sessionInfoLine("")),
-    ]);
-    expect(cleared?.name).toBeUndefined();
-  });
-
-  it("uses the last entry timestamp, then the header, then the mtime", () => {
-    const activity = buildSessionMeta(file, [
-      line(1, header("s", "/p", "2026-01-01T00:00:00.000Z")),
-      line(2, "2026-03-01T00:00:00.000Z\t"),
-      line(3, "2026-02-01T00:00:00.000Z\t"),
-    ]);
-    expect(activity?.modified).toBe(Date.parse("2026-03-01T00:00:00.000Z"));
-
-    const headerOnly = buildSessionMeta(file, [
-      line(1, header("s", "/p", "2026-01-01T00:00:00.000Z")),
-    ]);
-    expect(headerOnly?.modified).toBe(Date.parse("2026-01-01T00:00:00.000Z"));
-
-    const noTimes = buildSessionMeta(file, [
-      line(
-        1,
-        JSON.stringify({ type: "session", version: 3, id: "s", cwd: "" }),
-      ),
-    ]);
-    expect(noTimes?.modified).toBe(file.mtimeMs);
+    const customScope = resolveSessionScope(
+      "/Users/me/proj",
+      "/tmp/shared-sessions",
+      "/Users/me/.pi/agent",
+    );
+    expect(customScope.filterByCwd).toBe(true);
+    expect(customScope.sessionDir).toBe("/tmp/shared-sessions");
   });
 });
 
-describe.skipIf(!hasRipgrep())("listSessions", () => {
+describe("listSessionFiles", () => {
   let dir: TempDir;
-  let scope: SessionScope;
 
   beforeEach(async () => {
     dir = await makeTempDir();
-    scope = { cwd: "/project", sessionDir: dir.path, filterByCwd: false };
   });
 
   afterEach(async () => {
@@ -142,148 +81,185 @@ describe.skipIf(!hasRipgrep())("listSessions", () => {
     await dir.cleanup();
   });
 
-  it("reads the title from string content", async () => {
-    await dir.write(
-      "a.jsonl",
-      sessionFile([header("a", "/project"), userLine("plain question")]),
-    );
-    const [session] = await listSessions(scope);
-    expect(session).toMatchObject({ id: "a", cwd: "/project" });
-    expect(session?.title).toBe("plain question");
+  it("returns an empty array for a missing directory", async () => {
+    expect(await listSessionFiles(`${dir.path}/missing`)).toEqual([]);
   });
 
-  it("reads the title past leading image blocks", async () => {
-    await dir.write(
-      "a.jsonl",
-      sessionFile([
-        header("a", "/project"),
-        userLine([
-          { type: "image", data: "A".repeat(50_000), mimeType: "image/png" },
-          { type: "text", text: "with image" },
-        ]),
-      ]),
-    );
-    const [session] = await listSessions(scope);
-    expect(session?.title).toBe("with image");
+  it("propagates permission errors instead of swallowing them", async () => {
+    await dir.write("a.jsonl", sessionFile([header("a", "/p")]));
+    await chmod(dir.path, 0o000);
+    await expect(listSessionFiles(dir.path)).rejects.toMatchObject({
+      code: "EACCES",
+    });
   });
 
-  it("bounds the title length", async () => {
-    await dir.write(
-      "a.jsonl",
-      sessionFile([header("a", "/project"), userLine("x".repeat(5000))]),
-    );
-    const [session] = await listSessions(scope);
-    expect(session?.title.length).toBeLessThanOrEqual(300);
-  });
-
-  it("uses the latest session name, including an explicit clear", async () => {
-    await dir.write(
-      "named.jsonl",
-      sessionFile([
-        header("named", "/project"),
-        userLine("q"),
-        sessionInfoLine("First name"),
-        sessionInfoLine("Second name"),
-      ]),
-    );
-    await dir.write(
-      "cleared.jsonl",
-      sessionFile([
-        header("cleared", "/project"),
-        userLine("q"),
-        sessionInfoLine("Gone"),
-        sessionInfoLine(""),
-      ]),
-    );
-    const sessions = await listSessions(scope);
-    const byId = new Map(sessions.map((s) => [s.id, s]));
-    expect(byId.get("named")?.name).toBe("Second name");
-    expect(byId.get("cleared")?.name).toBeUndefined();
-  });
-
-  it("skips files that are not pi sessions", async () => {
-    await dir.write("empty.jsonl", "");
-    await dir.write("bad.jsonl", "not a session\n");
+  it("lists only top-level .jsonl files with size, mtime, and inode", async () => {
     await dir.write("notes.txt", "ignored");
-    await dir.write(
-      "ok.jsonl",
-      sessionFile([header("ok", "/project"), userLine("q")]),
-    );
-    expect((await listSessions(scope)).map((s) => s.id)).toEqual(["ok"]);
+    await dir.write("2026-01-01_a.jsonl", sessionFile([header("a", "/p")]));
+    await dir.write("2026-01-02_b.jsonl", sessionFile([header("b", "/p")]));
+    const files = await listSessionFiles(dir.path);
+    expect(files).toHaveLength(2);
+    expect(files[0]!.path.endsWith("2026-01-02_b.jsonl")).toBe(true);
+    expect(files[0]!.size).toBeGreaterThan(0);
+    expect(files[0]!.ino).toBeGreaterThan(0);
+  });
+});
+
+describe("parseSessionIncremental", () => {
+  let dir: TempDir;
+
+  beforeEach(async () => {
+    dir = await makeTempDir();
   });
 
-  it("orders by last activity, not by file mtime", async () => {
-    // Older mtime but newer messages: /resume orders by activity.
+  afterEach(async () => {
+    await dir.cleanup();
+  });
+
+  it("parses user, assistant, tool_call, and tool_result while excluding system and thinking", async () => {
+    const file = await dir.write(
+      "session.jsonl",
+      sessionFile([
+        header("s1", "/project/", "2026-01-01T00:00:00.000Z"),
+        systemLine("2026-01-01T00:00:01.000Z"),
+        userLine(
+          [
+            { type: "image", data: "A".repeat(20_000), mimeType: "image/png" },
+            { type: "text", text: "First prompt past image" },
+          ],
+          "2026-01-01T00:00:02.000Z",
+        ),
+        assistantLine(
+          "Visible answer",
+          [
+            { type: "thinking", thinking: "secret thinking content" },
+            {
+              type: "toolCall",
+              id: "c1",
+              name: "bash",
+              arguments: { command: "ls -la" },
+            },
+          ],
+          "2026-01-01T00:00:03.000Z",
+        ),
+        toolResultLine("file1.ts\nfile2.ts", "2026-01-01T00:00:04.000Z", {
+          toolName: "bash",
+          isError: true,
+        }),
+        sessionInfoLine("Named Session"),
+      ]),
+    );
+
+    const parsed = await parseSessionIncremental({
+      filePath: file,
+      startOffset: 0,
+      nextSeq: 1,
+    });
+
+    expect(parsed.state.id).toBe("s1");
+    expect(parsed.state.cwd).toBe("/project");
+    expect(parsed.state.title).toBe("First prompt past image");
+    expect(parsed.state.name).toBe("Named Session");
+    // Tool result timestamp (00:00:04) must NOT advance lastActivity beyond assistant (00:00:03).
+    expect(parsed.state.lastActivity).toBe(
+      Date.parse("2026-01-01T00:00:03.000Z"),
+    );
+    expect(parsed.state.conversationCount).toBe(2);
+
+    expect(parsed.messages.map((m) => [m.seq, m.role])).toEqual([
+      [1, "user"],
+      [2, "assistant"],
+      [3, "tool_call"],
+      [4, "tool_result"],
+    ]);
+    expect(parsed.messages[1]!.text).toBe("Visible answer");
+    expect(parsed.messages[2]!.text).toContain("[tool_call: bash]");
+    expect(parsed.messages[2]!.text).toContain("ls -la");
+    expect(parsed.messages[3]!.text).toContain("[tool_result: bash (error)]");
+    expect(
+      parsed.messages.some((m) => m.text.includes("secret thinking")),
+    ).toBe(false);
+    expect(parsed.messages.some((m) => m.text.includes("System prompt"))).toBe(
+      false,
+    );
+  });
+
+  it("resumes incrementally from exact byte offset and handles incomplete trailing writes", async () => {
+    const file = await dir.write(
+      "active.jsonl",
+      `${header("s2", "/project", T0)}\n${userLine("Turn 1", "2026-01-01T00:01:00.000Z")}\n{"type":"message","partial`,
+    );
+
+    const first = await parseSessionIncremental({
+      filePath: file,
+      startOffset: 0,
+      nextSeq: 1,
+    });
+
+    expect(first.messages).toHaveLength(1);
+    expect(first.nextSeq).toBe(2);
+
+    // Overwrite file cleanly with complete Turn 1 + Turn 2 at exact same prefix.
+    const validPrefix = `${header("s2", "/project", T0)}\n${userLine("Turn 1", "2026-01-01T00:01:00.000Z")}\n`;
+    expect(first.nextOffset).toBe(Buffer.byteLength(validPrefix, "utf8"));
+
     await dir.write(
       "active.jsonl",
+      `${validPrefix}${assistantLine("Turn 2 reply", [], "2026-01-01T00:02:00.000Z")}\n${sessionInfoLine("")}\n`,
+    );
+
+    const second = await parseSessionIncremental({
+      filePath: file,
+      startOffset: first.nextOffset,
+      nextSeq: first.nextSeq,
+      initialState: first.state,
+    });
+
+    expect(second.messages).toHaveLength(1);
+    expect(second.messages[0]!.seq).toBe(2);
+    expect(second.messages[0]!.text).toBe("Turn 2 reply");
+    expect(second.state.lastActivity).toBe(
+      Date.parse("2026-01-01T00:02:00.000Z"),
+    );
+    expect(second.state.name).toBeUndefined();
+  });
+
+  it("caps oversized tool_result payloads", async () => {
+    const file = await dir.write(
+      "big-tool.jsonl",
       sessionFile([
-        header("active", "/project", "2026-01-01T00:00:00.000Z"),
-        userLine("q", "2026-05-01T00:00:00.000Z"),
+        header("big", "/project"),
+        userLine("run"),
+        toolCallOnlyLine("cat big.log"),
+        toolResultLine("X".repeat(MAX_TOOL_TEXT_CHARS + 5000)),
       ]),
-      1_600_000_000_000,
     );
-    await dir.write(
-      "stale.jsonl",
+
+    const parsed = await parseSessionIncremental({
+      filePath: file,
+      startOffset: 0,
+      nextSeq: 1,
+    });
+    const toolMsg = parsed.messages.find((m) => m.role === "tool_result");
+    expect(toolMsg).toBeDefined();
+    expect(toolMsg!.text.length).toBeLessThan(MAX_TOOL_TEXT_CHARS + 100);
+    expect(toolMsg!.text).toContain("truncated");
+  });
+
+  it("extracts full parentId map across non-message entries", async () => {
+    const file = await dir.write(
+      "tree.jsonl",
       sessionFile([
-        header("stale", "/project", "2026-01-01T00:00:00.000Z"),
-        userLine("q", "2026-02-01T00:00:00.000Z"),
-      ]),
-      1_900_000_000_000,
-    );
-    const sessions = await listSessions(scope);
-    expect(sessions.map((s) => s.id)).toEqual(["active", "stale"]);
-    expect(sessions[0]?.modified).toBe(Date.parse("2026-05-01T00:00:00.000Z"));
-  });
-
-  it("counts assistant turns and tool results as activity or not, like pi", async () => {
-    await dir.write(
-      "a.jsonl",
-      sessionFile([
-        header("a", "/project"),
-        userLine("q", "2026-02-01T00:00:00.000Z"),
-        assistantLine("answer", [], "2026-03-01T00:00:00.000Z"),
-        toolResultLine("output", "2026-04-01T00:00:00.000Z"),
+        header("tree", "/project"),
+        userLine("root", T0, { id: "e1", parentId: null }),
+        modelChangeLine(T0, { id: "m1", parentId: "e1" }),
+        assistantLine("reply", [], T0, { id: "e2", parentId: "m1" }),
       ]),
     );
-    const [session] = await listSessions(scope);
-    expect(session?.modified).toBe(Date.parse("2026-03-01T00:00:00.000Z"));
-  });
 
-  it("filters by header cwd only for a custom session directory", async () => {
-    await dir.write(
-      "mine.jsonl",
-      sessionFile([header("mine", "/project"), userLine("a")]),
-    );
-    await dir.write(
-      "other.jsonl",
-      sessionFile([header("other", "/elsewhere"), userLine("b")]),
-    );
-    await dir.write(
-      "nocwd.jsonl",
-      sessionFile([header("nocwd", ""), userLine("c")]),
-    );
-    expect((await listSessions(scope)).map((s) => s.id).sort()).toEqual([
-      "mine",
-      "nocwd",
-      "other",
-    ]);
-    expect(
-      (await listSessions({ ...scope, filterByCwd: true })).map((s) => s.id),
-    ).toEqual(["mine"]);
-  });
-
-  it("returns an empty list for a missing directory", async () => {
-    expect(
-      await listSessions({ ...scope, sessionDir: `${dir.path}/missing` }),
-    ).toEqual([]);
-  });
-
-  it("reports directories it cannot read instead of showing none", async () => {
-    await dir.write(
-      "a.jsonl",
-      sessionFile([header("a", "/project"), userLine("q")]),
-    );
-    await chmod(dir.path, 0o000);
-    await expect(listSessions(scope)).rejects.toMatchObject({ code: "EACCES" });
+    const parents = await readSessionParentMap(file);
+    expect(parents?.get("e1")).toBeNull();
+    expect(parents?.get("m1")).toBe("e1");
+    expect(parents?.get("e2")).toBe("m1");
   });
 });

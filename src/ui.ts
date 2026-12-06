@@ -15,20 +15,20 @@ import {
   type ParsedQuery,
   parseQuery,
   REGEX_PREFIX,
-  type SearchResult,
 } from "./search";
 import type { DocumentMatch, SessionMatch, SessionMeta } from "./types";
+
+export interface UISearchResult {
+  matches: SessionMatch[];
+  truncated: number;
+}
 
 export type SearchFn = (
   query: ParsedQuery,
   sessions: readonly SessionMeta[],
   signal: AbortSignal,
-) => Promise<SearchResult>;
+) => Promise<UISearchResult>;
 
-/**
- * One list line. An empty query lists every session with no match attached,
- * so `match` is absent rather than an empty SessionMatch.
- */
 export interface Row {
   session: SessionMeta;
   match?: SessionMatch;
@@ -44,21 +44,15 @@ export interface SessionSearchViewOptions {
   onSelect: (sessionPath: string) => void;
   onCancel: () => void;
   now?: () => number;
-  /** Delay between the last keystroke and the ripgrep run. */
   debounceMs?: number;
 }
 
-export type ResumeSearchViewOptions = SessionSearchViewOptions;
-
-/** Layout mirrors pi's /resume selector: 10 single-line rows. */
 const LIST_ROWS = 10;
-/** Snippet lines shown for the selected session; the block has fixed height. */
 const PREVIEW_SNIPPETS = 4;
 const PREVIEW_LINES = PREVIEW_SNIPPETS + 1;
-/** Matches are aligned to this column inside the preview. */
 const SNIPPET_BEFORE_COLUMNS = 24;
 const SNIPPET_LABEL_WIDTH = 3;
-const DEFAULT_DEBOUNCE_MS = 80;
+const DEFAULT_DEBOUNCE_MS = 60;
 
 export function formatAge(now: number, then: number): string {
   const minutes = Math.floor((now - then) / 60_000);
@@ -77,7 +71,6 @@ export function sessionTitle(session: SessionMeta): string {
   return session.name ?? session.title;
 }
 
-/** Last `columns` visible columns of text, left-padded to exactly that width. */
 function alignRight(text: string, columns: number): string {
   const width = visibleWidth(text);
   const kept =
@@ -89,13 +82,6 @@ function alignRight(text: string, columns: number): string {
 
 type Notice = { color: "muted" | "warning" | "error"; text: string };
 
-/**
- * Editor replacement shown by /rs. Layout follows pi's session selector:
- * header, hints, query input, a fixed-height list of sessions, and a preview
- * of the selected session's matching messages. Every query runs ripgrep
- * through the injected search function; an empty query lists every session.
- * Nothing is cached beyond the current rows.
- */
 export class SessionSearchView implements Component, Focusable {
   private readonly theme: Theme;
   private readonly keybindings: KeybindingsManager;
@@ -115,14 +101,13 @@ export class SessionSearchView implements Component, Focusable {
   private rows: Row[] = [];
   private truncated = 0;
   private selectedIndex = 0;
+  private pendingSelectionPath: string | undefined;
   private searchError: string | undefined;
   private searching = false;
   private finished = false;
 
-  private scanLoaded = 0;
-  private scanTotal = 0;
-  private indexingDone = 0;
-  private indexingTotal = 0;
+  private syncProcessed = 0;
+  private syncTotal = 0;
 
   private debounceTimer: NodeJS.Timeout | undefined;
   private inFlight: AbortController | undefined;
@@ -162,34 +147,14 @@ export class SessionSearchView implements Component, Focusable {
     const previousPath = this.getSelectedSessionPath();
     this.sessions = sessions;
     this.loadError = undefined;
+    this.pendingSelectionPath = previousPath;
     this.runSearch(true);
-    if (previousPath) {
-      const newIndex = this.rows.findIndex(
-        (r) => r.session.path === previousPath,
-      );
-      if (newIndex !== -1 && newIndex !== this.selectedIndex) {
-        this.selectedIndex = newIndex;
-        this.requestRender();
-      }
-    }
   }
 
-  setScanProgress(loaded: number, total: number): void {
-    this.scanLoaded = loaded;
-    this.scanTotal = total;
+  setSyncProgress(processed: number, total: number): void {
+    this.syncProcessed = processed;
+    this.syncTotal = total;
     this.requestRender();
-  }
-
-  setIndexingProgress(done: number, total: number): void {
-    this.indexingDone = done;
-    this.indexingTotal = total;
-    this.requestRender();
-  }
-
-  refreshSearch(): void {
-    if (this.parsed.kind !== "empty" && !this.searching) {
-      this.runSearch(true);
-    }
   }
 
   setLoadError(error: unknown): void {
@@ -247,11 +212,13 @@ export class SessionSearchView implements Component, Focusable {
       this.moveSelection(LIST_ROWS);
       return;
     }
+
     const before = this.input.getValue();
     this.input.handleInput(data);
     if (this.input.getValue() !== before) {
       this.parsed = parseQuery(this.input.getValue());
       this.selectedIndex = 0;
+      this.pendingSelectionPath = undefined;
       this.runSearch(false);
     }
     this.requestRender();
@@ -272,26 +239,28 @@ export class SessionSearchView implements Component, Focusable {
   private renderHeader(width: number): string[] {
     const theme = this.theme;
     const title = theme.bold("Resume Session (Search)");
+    const syncing = this.syncTotal > 0 && this.syncProcessed < this.syncTotal;
+    const syncSuffix = syncing
+      ? ` · syncing ${this.syncProcessed}/${this.syncTotal}`
+      : "";
+
     let right: string;
     if (this.loadError) {
       right = theme.fg("error", "Unavailable");
     } else if (!this.sessions) {
-      if (this.scanTotal > 0) {
-        right = theme.fg(
-          "accent",
-          `Loading ${this.scanLoaded}/${this.scanTotal}…`,
-        );
-      } else {
-        right = theme.fg("accent", "Loading…");
-      }
+      right = theme.fg(
+        "accent",
+        this.syncTotal > 0
+          ? `Indexing ${this.syncProcessed}/${this.syncTotal}…`
+          : "Loading…",
+      );
     } else if (this.searching) {
       right = theme.fg("accent", "Searching…");
     } else if (this.parsed.kind === "empty") {
-      let status = `${this.sessions.length} sessions`;
-      if (this.indexingTotal > 0 && this.indexingDone < this.indexingTotal) {
-        status += ` · indexing ${this.indexingDone}/${this.indexingTotal}`;
-      }
-      right = theme.fg("muted", status);
+      right = theme.fg(
+        "muted",
+        `${this.sessions.length} sessions${syncSuffix}`,
+      );
     } else {
       const hits = this.rows.reduce(
         (sum, row) => sum + (row.match?.hitCount ?? 0),
@@ -300,9 +269,10 @@ export class SessionSearchView implements Component, Focusable {
       const plus = this.rows.some((row) => row.match?.capped) ? "+" : "";
       right = theme.fg(
         "muted",
-        `${this.rows.length}/${this.sessions.length} sessions · ${hits}${plus} hits`,
+        `${this.rows.length}/${this.sessions.length} sessions · ${hits}${plus} hits${syncSuffix}`,
       );
     }
+
     const rightText = truncateToWidth(right, width, "");
     const availableLeft = Math.max(0, width - visibleWidth(rightText) - 1);
     const left = truncateToWidth(title, availableLeft, "");
@@ -313,19 +283,21 @@ export class SessionSearchView implements Component, Focusable {
     const sep = theme.fg("muted", " · ");
     const hint = (keys: string, text: string) =>
       theme.fg("dim", keys) + theme.fg("muted", ` ${text}`);
+
     const hint1 =
       hint(`${REGEX_PREFIX}<pattern>`, "regex") +
       sep +
-      theme.fg("muted", "case-sensitive when the query has uppercase");
+      theme.fg("muted", "case-sensitive when query has uppercase");
     const hint2 =
       this.truncated > 0
         ? theme.fg(
             "warning",
-            `${this.truncated} ${this.truncated === 1 ? "session" : "sessions"} hit the scan limit; refine the query`,
+            `${this.truncated} more ${this.truncated === 1 ? "session" : "sessions"} matched; refine the query`,
           )
         : hint(this.keyLabel("tui.select.confirm"), "resume") +
           sep +
           hint(this.keyLabel("tui.select.cancel"), "cancel");
+
     return [
       `${left}${" ".repeat(spacing)}${rightText}`,
       truncateToWidth(hint1, width, "…"),
@@ -345,6 +317,7 @@ export class SessionSearchView implements Component, Focusable {
         theme.fg(notice.color, truncateToWidth(`  ${notice.text}`, width, "…")),
       ];
     }
+
     const lines: string[] = [];
     const count = this.rows.length;
     const start = Math.max(
@@ -438,14 +411,18 @@ export class SessionSearchView implements Component, Focusable {
     const range = match.ranges[0];
     if (!range) return "";
     const snippet = buildSnippet(
-      match.document.text,
+      match.message.text,
       range,
       SNIPPET_BEFORE_COLUMNS * 2,
       Math.max(width, 80),
     );
-    const label = (match.document.role === "user" ? "you" : "pi").padStart(
-      SNIPPET_LABEL_WIDTH,
-    );
+    const roleLabel =
+      match.message.role === "user"
+        ? "you"
+        : match.message.role === "assistant"
+          ? "pi"
+          : "tls";
+    const label = roleLabel.padStart(SNIPPET_LABEL_WIDTH);
     const line =
       `  ${theme.fg("dim", label)}  ` +
       theme.fg("muted", alignRight(snippet.before, SNIPPET_BEFORE_COLUMNS)) +
@@ -456,6 +433,7 @@ export class SessionSearchView implements Component, Focusable {
 
   private moveSelection(delta: number): void {
     if (this.rows.length === 0) return;
+    this.pendingSelectionPath = undefined;
     this.selectedIndex = Math.max(
       0,
       Math.min(this.rows.length - 1, this.selectedIndex + delta),
@@ -476,7 +454,20 @@ export class SessionSearchView implements Component, Focusable {
     callback();
   }
 
-  /** Cancels pending work and schedules a search for the current query. */
+  private applySelectionAfterUpdate(): void {
+    if (this.pendingSelectionPath) {
+      const preserved = this.rows.findIndex(
+        (row) => row.session.path === this.pendingSelectionPath,
+      );
+      this.pendingSelectionPath = undefined;
+      if (preserved !== -1) {
+        this.selectedIndex = preserved;
+        return;
+      }
+    }
+    this.clampSelection();
+  }
+
   private runSearch(immediate: boolean): void {
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = undefined;
@@ -486,18 +477,21 @@ export class SessionSearchView implements Component, Focusable {
     this.searchError = undefined;
     this.searching = false;
     this.truncated = 0;
+
     const sessions = this.sessions;
     if (!sessions) {
       this.rows = [];
       this.requestRender();
       return;
     }
+
     if (this.parsed.kind === "empty") {
       this.rows = sessions.map((session) => ({ session }));
-      this.clampSelection();
+      this.applySelectionAfterUpdate();
       this.requestRender();
       return;
     }
+
     const query = this.parsed;
     const generation = this.generation;
     const start = () => {
@@ -517,6 +511,7 @@ export class SessionSearchView implements Component, Focusable {
     this.inFlight = controller;
     this.searching = true;
     this.requestRender();
+
     this.search(query, sessions, controller.signal)
       .then((result) => {
         if (generation !== this.generation) return;
@@ -525,12 +520,13 @@ export class SessionSearchView implements Component, Focusable {
           match,
         }));
         this.truncated = result.truncated;
-        this.clampSelection();
+        this.applySelectionAfterUpdate();
       })
       .catch((error: unknown) => {
         if (generation !== this.generation) return;
         this.rows = [];
         this.selectedIndex = 0;
+        this.pendingSelectionPath = undefined;
         this.searchError = describeError(error);
       })
       .finally(() => {
@@ -549,7 +545,6 @@ export class SessionSearchView implements Component, Focusable {
   }
 }
 
-/** Shared by the listing and search paths so both report rg the same way. */
 export function describeError(error: unknown): string {
   if (error instanceof RipgrepUnavailableError) {
     return "ripgrep (rg) is not installed or not on PATH";
@@ -560,6 +555,3 @@ export function describeError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   return `Search failed: ${message}`;
 }
-
-export type ResumeSearchView = SessionSearchView;
-export const ResumeSearchView = SessionSearchView;

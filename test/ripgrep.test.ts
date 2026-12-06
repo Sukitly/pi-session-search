@@ -3,30 +3,14 @@ import {
   AbortError,
   escapeRipgrepRegex,
   parseRipgrepJson,
-  parseRipgrepLines,
   RipgrepError,
   RipgrepUnavailableError,
   runRipgrep,
 } from "../src/ripgrep";
 import { hasRipgrep } from "./fixtures";
 
-describe("parseRipgrepLines", () => {
-  it("parses path\\0line:text records and skips malformed ones", () => {
-    const output = [
-      "/dir/odd:name.jsonl\u00001:first:line",
-      "garbage",
-      "/dir/b.jsonl\u0000x:bad number",
-      "/dir/b.jsonl\u00003:third\r",
-    ].join("\n");
-    expect(parseRipgrepLines(output)).toEqual([
-      { path: "/dir/odd:name.jsonl", lineNumber: 1, text: "first:line" },
-      { path: "/dir/b.jsonl", lineNumber: 3, text: "third" },
-    ]);
-  });
-});
-
 describe("parseRipgrepJson", () => {
-  it("keeps match records with byte submatches", () => {
+  it("keeps match records with non-empty byte submatches", () => {
     const output = [
       '{"type":"begin","data":{"path":{"text":"<stdin>"}}}',
       '{"type":"match","data":{"path":{"text":"<stdin>"},"lines":{"text":"ab\\n"},"line_number":2,"absolute_offset":0,"submatches":[{"match":{"text":"b"},"start":1,"end":2},{"match":{"text":""},"start":2,"end":2}]}}',

@@ -2,32 +2,18 @@ import type {
   ExtensionAPI,
   ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
-import {
-  getSessionDatabase,
-  listRecentSessionsFromDb,
-  syncFtsBackground,
-  syncMetadataQuick,
-} from "./db";
-import { searchSessions } from "./search";
-import { defaultSessionDir, listSessions, sessionCwdMatches } from "./sessions";
+import { getSessionDatabase } from "./db";
+import { syncIndex } from "./indexer";
+import { listAllSessionMetas, searchSessions } from "./search";
+import { scopeFromExtensionContext } from "./sessions";
 import type { SessionScope } from "./types";
 import { SessionSearchView } from "./ui";
 
-/** Short for "resume with search": the same flow as /resume, plus content search. */
 export const COMMAND_NAME = "rs";
+const UI_REFRESH_THROTTLE_MS = 150;
 
-/** Scope rules match pi's /resume "current folder" listing. */
 export function scopeFromContext(ctx: ExtensionCommandContext): SessionScope {
-  const cwd = ctx.sessionManager.getCwd();
-  const fallback = defaultSessionDir(cwd);
-  // In-memory sessions (--no-session) report an empty directory; pi's own
-  // listing treats that as the default directory.
-  const sessionDir = ctx.sessionManager.getSessionDir() || fallback;
-  return {
-    cwd,
-    sessionDir,
-    filterByCwd: sessionDir !== fallback,
-  };
+  return scopeFromExtensionContext(ctx);
 }
 
 export function registerResumeSearch(pi: ExtensionAPI): void {
@@ -39,24 +25,34 @@ export function registerResumeSearch(pi: ExtensionAPI): void {
         ctx.ui.notify(`/${COMMAND_NAME} requires interactive mode`, "error");
         return;
       }
+
       const scope = scopeFromContext(ctx);
       const currentSessionPath = ctx.sessionManager.getSessionFile();
 
       const selected = await ctx.ui.custom<string | undefined>(
         (tui, theme, keybindings, done) => {
-          let db: ReturnType<typeof getSessionDatabase> | undefined;
-          try {
-            db = getSessionDatabase(scope.sessionDir);
-          } catch {
-            db = undefined;
-          }
-
           const listing = new AbortController();
+
           const view = new SessionSearchView({
             theme,
             keybindings,
-            search: (query, sessions, signal) =>
-              searchSessions(query, { sessions, signal, db }),
+            search: async (query, _sessions, signal) => {
+              const db = getSessionDatabase(scope.sessionDir);
+              if (!db) return { matches: [], truncated: 0 };
+              const outcome = await searchSessions(db, scope, {
+                query,
+                role: "all",
+                includeTools: false,
+                limit: 200,
+                maxMatchesPerSession: 20,
+                prefixLastToken: true,
+                signal,
+              });
+              return {
+                matches: outcome.matches,
+                truncated: outcome.truncatedSessions,
+              };
+            },
             initialQuery: args.trim(),
             currentSessionPath,
             requestRender: () => tui.requestRender(),
@@ -70,87 +66,65 @@ export function registerResumeSearch(pi: ExtensionAPI): void {
             },
           });
 
-          // 1. Immediately populate from SQLite cache if available (< 1ms)
+          // 1. Immediately populate from existing SQLite cache (< 1ms)
           let hasCached = false;
-          if (db) {
-            try {
-              const cached = listRecentSessionsFromDb(
-                db,
-                undefined,
-                scope.filterByCwd,
-                scope.cwd,
-              );
+          try {
+            const cachedDb = getSessionDatabase(scope.sessionDir);
+            if (cachedDb) {
+              const cached = listAllSessionMetas(cachedDb, scope);
               if (cached.length > 0) {
                 view.setSessions(cached);
                 hasCached = true;
               }
-            } catch {
-              // ignore cache read failure
             }
+          } catch {
+            // Fall through to full sync error handling below.
           }
 
-          // 2. Perform fast progressive metadata scan + background non-blocking FTS sync
+          // 2. Non-blocking incremental sync with throttled UI updates
           void (async () => {
             if (listing.signal.aborted) return;
-            if (db) {
-              try {
-                await syncMetadataQuick(db, scope, {
-                  signal: listing.signal,
-                  onProgress: (loaded, total, partial) => {
-                    if (listing.signal.aborted) return;
-                    view.setScanProgress(loaded, total);
-                    if (!hasCached) {
-                      const filtered =
-                        scope.filterByCwd && scope.cwd
-                          ? partial.filter((s) =>
-                              sessionCwdMatches(s.cwd, scope.cwd),
-                            )
-                          : partial;
-                      if (filtered.length > 0) {
-                        view.setSessions(filtered);
-                      }
-                    }
-                  },
-                });
+            let lastFlush = 0;
 
-                if (listing.signal.aborted) return;
-                const fresh = listRecentSessionsFromDb(
-                  db,
-                  undefined,
-                  scope.filterByCwd,
-                  scope.cwd,
-                );
-                view.setSessions(fresh);
-                hasCached = true;
-
-                // 3. Background non-blocking FTS indexing
-                await syncFtsBackground(db, scope, {
-                  signal: listing.signal,
-                  onFileIndexed: (_path, done, total) => {
-                    if (listing.signal.aborted) return;
-                    view.setIndexingProgress(done, total);
-                    if (view.getQuery().trim() !== "") {
-                      view.refreshSearch();
-                    }
-                  },
-                });
-              } catch {
-                if (!hasCached && !listing.signal.aborted) {
-                  listSessions(scope, { signal: listing.signal })
-                    .then((sessions) => view.setSessions(sessions))
-                    .catch((error: unknown) => {
-                      if (listing.signal.aborted) return;
-                      view.setLoadError(error);
-                    });
-                }
-              }
-            } else {
-              listSessions(scope, { signal: listing.signal })
-                .then((sessions) => view.setSessions(sessions))
-                .catch((error: unknown) => {
+            try {
+              const result = await syncIndex(scope, {
+                signal: listing.signal,
+                onProgress: ({ processed, total, changed }) => {
                   if (listing.signal.aborted) return;
-                  view.setLoadError(error);
-                });
+                  const now = Date.now();
+                  if (
+                    processed !== total &&
+                    now - lastFlush < UI_REFRESH_THROTTLE_MS
+                  ) {
+                    return;
+                  }
+                  lastFlush = now;
+                  view.setSyncProgress(processed, total);
+                  if (changed > 0 || !hasCached) {
+                    const db = getSessionDatabase(scope.sessionDir);
+                    if (db) {
+                      view.setSessions(listAllSessionMetas(db, scope));
+                      hasCached = true;
+                    }
+                  }
+                },
+              });
+
+              if (listing.signal.aborted) return;
+              view.setSyncProgress(result.scanned, result.scanned);
+
+              if (result.db) {
+                if (result.updated > 0 || result.deleted > 0 || !hasCached) {
+                  view.setSessions(listAllSessionMetas(result.db, scope));
+                }
+              } else if (!hasCached) {
+                view.setSessions([]);
+              }
+            } catch (error) {
+              if (listing.signal.aborted) return;
+              if (!hasCached) {
+                view.setLoadError(error);
+              }
             }
           })();
 
