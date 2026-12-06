@@ -426,8 +426,7 @@ export class SessionSearchView implements Component, Focusable {
   private renderSummaryLine(summaryText: string, width: number): string {
     const theme = this.theme;
     const label = "sum".padStart(SNIPPET_LABEL_WIDTH);
-    const line =
-      `  ${theme.fg("dim", label)}  ` + theme.fg("muted", summaryText);
+    const line = `  ${theme.fg("dim", label)}  ${theme.fg("muted", summaryText)}`;
     return truncateToWidth(line, width, "…");
   }
 
