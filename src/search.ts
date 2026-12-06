@@ -1,8 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
-import { executeReadOnlySql } from "./db";
+import { executeReadOnlySql, isToolRole } from "./db";
 import { readSessionParentMap } from "./parser";
 import { parseRipgrepJson, type RipgrepOptions, runRipgrep } from "./ripgrep";
-import { buildFtsQuery } from "./tokenizer";
+import { buildFtsQuery, buildSingleTermFtsClause } from "./tokenizer";
 import type {
   DocumentMatch,
   MatchRange,
@@ -28,6 +28,7 @@ export const REGEX_PREFIX = "re:";
 export const MAX_RANGES_PER_DOCUMENT = 20;
 const REGEX_BATCH_BYTES = 4 * 1024 * 1024;
 const REGEX_CANDIDATE_CAP = 50_000;
+const SUMMARY_PREVIEW_CHARS = 240;
 
 export type ParsedQuery =
   | { kind: "empty" }
@@ -142,11 +143,6 @@ function mergeRanges(ranges: MatchRange[], maxRanges: number): MatchRange[] {
 
 /**
  * Evaluates a literal or multi-term query against a single message's content.
- *
- * - Prefers exact contiguous matches of the full query string when present.
- * - For multi-word queries (`terms.length > 1`) that do not appear contiguously,
- *   requires every term to match at least once (AND semantics) and collects
- *   fair per-term ranges so no early high-frequency term can starve later terms.
  */
 export function matchMessageLiteral(
   text: string,
@@ -179,8 +175,6 @@ export function matchMessageLiteral(
     }
   }
 
-  // Reserve guaranteed first hits for every term before filling remaining slots
-  // so high-frequency earlier terms cannot evict a later term's match range.
   const remainingSlots = Math.max(0, maxRanges - guaranteed.length);
   const selected = [...guaranteed, ...extras.slice(0, remainingSlots)];
 
@@ -210,6 +204,16 @@ export function byteRangesToCharRanges(
 
 function flatten(text: string): string {
   return text.replace(WHITESPACE, " ");
+}
+
+export function formatSummaryPreview(
+  summary: string | undefined,
+): string | undefined {
+  if (!summary) return undefined;
+  const cleaned = flatten(summary.replace(/^#+\s*/gm, "")).trim();
+  if (cleaned === "") return undefined;
+  if (cleaned.length <= SUMMARY_PREVIEW_CHARS) return cleaned;
+  return `${cleaned.slice(0, SUMMARY_PREVIEW_CHARS)}...`;
 }
 
 /** Extracts single-line context around a match range. */
@@ -253,9 +257,9 @@ export function resolveAllowedRoles(
     return [roleFilter];
   }
   if (includeTools) {
-    return ["user", "assistant", "tool_call", "tool_result"];
+    return ["user", "assistant", "summary", "tool_call", "tool_result"];
   }
-  return ["user", "assistant"];
+  return ["user", "assistant", "summary"];
 }
 
 interface SessionRow {
@@ -264,6 +268,8 @@ interface SessionRow {
   cwd: string;
   name: string | null;
   title: string;
+  parent_session: string | null;
+  summary: string | null;
   created_at: number;
   modified_at: number;
   message_count: number;
@@ -276,6 +282,8 @@ function rowToSessionMeta(row: SessionRow): SessionMeta {
     cwd: row.cwd,
     name: row.name ?? undefined,
     title: row.title,
+    parentSession: row.parent_session ?? undefined,
+    summary: row.summary ?? undefined,
     createdAt: row.created_at,
     modified: row.modified_at,
     messageCount: row.message_count,
@@ -288,6 +296,8 @@ export function sessionMetaToSummary(meta: SessionMeta): SessionSummaryItem {
     name: meta.name,
     title: meta.title,
     path: meta.path,
+    parentSession: meta.parentSession,
+    summaryPreview: formatSummaryPreview(meta.summary),
     createdAt: new Date(meta.createdAt).toISOString(),
     modifiedAt: new Date(meta.modified).toISOString(),
     messageCount: meta.messageCount,
@@ -302,7 +312,7 @@ export function listAllSessionMetas(
   scope: SessionScope,
 ): SessionMeta[] {
   let sql =
-    "SELECT path, id, cwd, name, title, created_at, modified_at, message_count FROM sessions";
+    "SELECT path, id, cwd, name, title, parent_session, summary, created_at, modified_at, message_count FROM sessions";
   const params: Array<string | number> = [];
 
   if (scope.filterByCwd) {
@@ -354,7 +364,7 @@ export function listSessionsFromDb(
 
   const rows = db
     .prepare(
-      `SELECT path, id, cwd, name, title, created_at, modified_at, message_count
+      `SELECT path, id, cwd, name, title, parent_session, summary, created_at, modified_at, message_count
        FROM sessions${whereClause}
        ORDER BY modified_at DESC
        LIMIT ? OFFSET ?`,
@@ -376,6 +386,7 @@ export function listSessionsFromDb(
 export interface UnifiedSearchOptions {
   query: ParsedQuery;
   sessionId?: string;
+  excludeSessionPath?: string;
   role?: RoleFilter;
   includeTools?: boolean;
   since?: string;
@@ -390,12 +401,12 @@ export interface UnifiedSearchOptions {
 
 export interface UnifiedSearchResult {
   matches: SessionMatch[];
-  /** Number of additional sessions omitted due to `limit`, or capped sessions in regex mode. */
   truncatedSessions: number;
   truncated: boolean;
 }
 
 interface JoinedMessageRow {
+  rowid?: number;
   session_path: string;
   session_id: string;
   seq: number;
@@ -408,9 +419,12 @@ interface JoinedMessageRow {
   s_cwd: string;
   s_name: string | null;
   s_title: string;
+  s_parent_session: string | null;
+  s_summary: string | null;
   s_created_at: number;
   s_modified_at: number;
   s_message_count: number;
+  rank?: number;
   matched_msgs?: number;
   session_score?: number;
 }
@@ -422,6 +436,7 @@ function appendCommonMessageFilters(
   options: {
     roles: MessageRole[];
     sessionId?: string;
+    excludeSessionPath?: string;
     sinceMs?: number;
     untilMs?: number;
   },
@@ -429,6 +444,11 @@ function appendCommonMessageFilters(
   if (scope.filterByCwd) {
     conditions.push("s.cwd = ?");
     sqlParams.push(scope.cwd);
+  }
+
+  if (options.excludeSessionPath) {
+    conditions.push("m.session_path != ?");
+    sqlParams.push(options.excludeSessionPath);
   }
 
   if (options.roles.length === 1) {
@@ -465,6 +485,8 @@ function rowToMetaFromJoined(row: JoinedMessageRow): SessionMeta {
     cwd: row.s_cwd,
     name: row.s_name ?? undefined,
     title: row.s_title,
+    parentSession: row.s_parent_session ?? undefined,
+    summary: row.s_summary ?? undefined,
     createdAt: row.s_created_at,
     modified: row.s_modified_at,
     messageCount: row.s_message_count,
@@ -482,6 +504,106 @@ function rowToSessionMessage(row: JoinedMessageRow): SessionMessage {
   };
 }
 
+/**
+ * Builds the FTS5 `hits` CTE selecting from `conversation_fts`, `tools_fts`,
+ * or both (`UNION ALL`) depending on the requested roles so tool outputs never
+ * dilute conversation BM25 IDF weights.
+ */
+function buildFtsHitsCte(
+  roles: readonly MessageRole[],
+  matchClause: string,
+  filterClause: string,
+  filterParams: readonly (string | number)[],
+): { cteSql: string; params: Array<string | number> } {
+  const wantConv = roles.some((r) => !isToolRole(r));
+  const wantTools = roles.some((r) => isToolRole(r));
+
+  const singleBranch = (ftsTable: "conversation_fts" | "tools_fts") => `
+    SELECT
+      m.rowid,
+      m.session_path,
+      m.session_id,
+      m.seq,
+      m.entry_id,
+      m.parent_id,
+      m.role,
+      m.timestamp,
+      m.content,
+      s.id AS s_id,
+      s.cwd AS s_cwd,
+      s.name AS s_name,
+      s.title AS s_title,
+      s.parent_session AS s_parent_session,
+      s.summary AS s_summary,
+      s.created_at AS s_created_at,
+      s.modified_at AS s_modified_at,
+      s.message_count AS s_message_count,
+      bm25(${ftsTable}) AS rank
+    FROM ${ftsTable}
+    JOIN messages m ON m.rowid = ${ftsTable}.rowid
+    JOIN sessions s ON s.path = m.session_path
+    WHERE ${ftsTable}.tokens MATCH ?${filterClause}
+  `;
+
+  if (wantConv && wantTools) {
+    return {
+      cteSql: `WITH hits AS MATERIALIZED (${singleBranch("conversation_fts")} UNION ALL ${singleBranch("tools_fts")})`,
+      params: [matchClause, ...filterParams, matchClause, ...filterParams],
+    };
+  }
+
+  const targetTable = wantTools ? "tools_fts" : "conversation_fts";
+  return {
+    cteSql: `WITH hits AS MATERIALIZED (${singleBranch(targetTable)})`,
+    params: [matchClause, ...filterParams],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Multi-line Regex Search over Indexed Messages
+// ---------------------------------------------------------------------------
+
+interface BatchMessageSlot {
+  row: JoinedMessageRow;
+  /** 1-based starting line number inside the batch stdin sent to ripgrep. */
+  startLine: number;
+  /** Inclusive 1-based ending line number inside the batch stdin. */
+  endLine: number;
+  /** UTF-8 byte offset inside `row.content` where each line begins. */
+  lineByteOffsets: number[];
+}
+
+function computeLineByteOffsets(text: string): number[] {
+  const bytes = Buffer.from(text, "utf8");
+  const offsets: number[] = [0];
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 0x0a) {
+      offsets.push(i + 1);
+    }
+  }
+  return offsets;
+}
+
+function findSlotForLine(
+  slots: readonly BatchMessageSlot[],
+  lineNumber: number,
+): BatchMessageSlot | undefined {
+  let lo = 0;
+  let hi = slots.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const slot = slots[mid]!;
+    if (lineNumber < slot.startLine) {
+      hi = mid - 1;
+    } else if (lineNumber > slot.endLine) {
+      lo = mid + 1;
+    } else {
+      return slot;
+    }
+  }
+  return undefined;
+}
+
 async function searchRegexOverMessages(
   db: DatabaseSync,
   scope: SessionScope,
@@ -490,6 +612,7 @@ async function searchRegexOverMessages(
   roles: MessageRole[],
   options: {
     sessionId?: string;
+    excludeSessionPath?: string;
     sinceMs?: number;
     untilMs?: number;
     limit: number;
@@ -503,6 +626,7 @@ async function searchRegexOverMessages(
   appendCommonMessageFilters(conditions, sqlParams, scope, {
     roles,
     sessionId: options.sessionId,
+    excludeSessionPath: options.excludeSessionPath,
     sinceMs: options.sinceMs,
     untilMs: options.untilMs,
   });
@@ -510,45 +634,18 @@ async function searchRegexOverMessages(
   const whereClause =
     conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
 
-  const rows = db
-    .prepare(
-      `SELECT m.session_path, m.session_id, m.seq, m.entry_id, m.parent_id,
-              m.role, m.timestamp, m.content,
-              s.id AS s_id, s.cwd AS s_cwd, s.name AS s_name, s.title AS s_title,
-              s.created_at AS s_created_at, s.modified_at AS s_modified_at,
-              s.message_count AS s_message_count
-       FROM messages m
-       JOIN sessions s ON s.path = m.session_path${whereClause}
-       ORDER BY s.modified_at DESC, m.seq ASC
-       LIMIT ?`,
-    )
-    .all(
-      ...sqlParams,
-      REGEX_CANDIDATE_CAP + 1,
-    ) as unknown as JoinedMessageRow[];
-
-  const hitCandidateCap = rows.length > REGEX_CANDIDATE_CAP;
-  const candidateRows = hitCandidateCap
-    ? rows.slice(0, REGEX_CANDIDATE_CAP)
-    : rows;
-
-  if (candidateRows.length === 0) {
-    // Still validate the regex pattern by invoking rg on empty input so
-    // invalid patterns report RipgrepError consistently.
-    const rgArgs = [
-      "--json",
-      ...(caseSensitive ? [] : ["--ignore-case"]),
-      "-e",
-      source,
-    ];
-    const rgOpts: RipgrepOptions = {
-      input: "",
-      signal: options.signal,
-      command: options.ripgrepCommand,
-    };
-    await runRipgrep(rgArgs, rgOpts);
-    return { matches: [], truncatedSessions: 0, truncated: false };
-  }
+  const stmt = db.prepare(
+    `SELECT m.session_path, m.session_id, m.seq, m.entry_id, m.parent_id,
+            m.role, m.timestamp, m.content,
+            s.id AS s_id, s.cwd AS s_cwd, s.name AS s_name, s.title AS s_title,
+            s.parent_session AS s_parent_session, s.summary AS s_summary,
+            s.created_at AS s_created_at, s.modified_at AS s_modified_at,
+            s.message_count AS s_message_count
+     FROM messages m
+     JOIN sessions s ON s.path = m.session_path${whereClause}
+     ORDER BY s.modified_at DESC, m.seq ASC
+     LIMIT ?`,
+  );
 
   const rgArgs = [
     "--json",
@@ -556,6 +653,10 @@ async function searchRegexOverMessages(
     "-e",
     source,
   ];
+  const rgBaseOpts: RipgrepOptions = {
+    signal: options.signal,
+    command: options.ripgrepCommand,
+  };
 
   const bySession = new Map<
     string,
@@ -567,67 +668,120 @@ async function searchRegexOverMessages(
     }
   >();
 
-  // Stream batches bounded by byte size into ripgrep stdin.
-  let idx = 0;
-  while (idx < candidateRows.length) {
-    const batchRows: JoinedMessageRow[] = [];
-    const batchLines: string[] = [];
-    let batchBytes = 0;
+  let slots: BatchMessageSlot[] = [];
+  let batchChunks: string[] = [];
+  let batchBytes = 0;
+  let nextLineNumber = 1;
+  let totalSeen = 0;
+  let hitCandidateCap = false;
 
-    while (idx < candidateRows.length) {
-      const row = candidateRows[idx]!;
-      // Replacing \r and \n each with a single ASCII space preserves UTF-8
-      // byte lengths 1:1 with the original content string.
-      const singleLine = row.content.replace(/[\r\n]/g, " ");
-      const lineBytes = Buffer.byteLength(singleLine, "utf8") + 1;
-      if (batchRows.length > 0 && batchBytes + lineBytes > REGEX_BATCH_BYTES) {
-        break;
-      }
-      batchRows.push(row);
-      batchLines.push(singleLine);
-      batchBytes += lineBytes;
-      idx++;
-    }
+  const flushBatch = async () => {
+    if (slots.length === 0) return;
 
     const output = await runRipgrep(rgArgs, {
-      input: batchLines.join("\n"),
-      signal: options.signal,
-      command: options.ripgrepCommand,
+      ...rgBaseOpts,
+      input: batchChunks.join("\n"),
     });
 
+    // Aggregate matches per message slot (a multiline message may match on
+    // several lines within the same batch).
+    const perSlotMatches = new Map<
+      BatchMessageSlot,
+      { submatches: Array<{ start: number; end: number }>; total: number }
+    >();
+
     for (const rgMatch of parseRipgrepJson(output)) {
-      const row = batchRows[rgMatch.lineNumber - 1];
-      if (!row) continue;
-      const ranges = byteRangesToCharRanges(
-        row.content,
-        rgMatch.submatches.slice(0, MAX_RANGES_PER_DOCUMENT),
-      );
+      const slot = findSlotForLine(slots, rgMatch.lineNumber);
+      if (!slot) continue;
+      const localLineIdx = rgMatch.lineNumber - slot.startLine;
+      const lineByteOffset = slot.lineByteOffsets[localLineIdx] ?? 0;
+
+      let agg = perSlotMatches.get(slot);
+      if (!agg) {
+        agg = { submatches: [], total: 0 };
+        perSlotMatches.set(slot, agg);
+      }
+
+      for (const sm of rgMatch.submatches) {
+        agg.total++;
+        if (agg.submatches.length < MAX_RANGES_PER_DOCUMENT) {
+          agg.submatches.push({
+            start: lineByteOffset + sm.start,
+            end: lineByteOffset + sm.end,
+          });
+        }
+      }
+    }
+
+    for (const [slot, agg] of perSlotMatches.entries()) {
+      const ranges = byteRangesToCharRanges(slot.row.content, agg.submatches);
       if (ranges.length === 0) continue;
 
-      const totalInMsg = rgMatch.submatches.length;
-      let group = bySession.get(row.session_path);
+      let group = bySession.get(slot.row.session_path);
       if (!group) {
         group = {
-          meta: rowToMetaFromJoined(row),
+          meta: rowToMetaFromJoined(slot.row),
           matches: [],
           hitCount: 0,
           capped: false,
         };
-        bySession.set(row.session_path, group);
+        bySession.set(slot.row.session_path, group);
       }
 
       if (group.matches.length < options.maxMatchesPerSession) {
         group.matches.push({
-          message: rowToSessionMessage(row),
+          message: rowToSessionMessage(slot.row),
           ranges,
-          hitCount: totalInMsg,
+          hitCount: agg.total,
         });
-        group.hitCount += totalInMsg;
+        group.hitCount += agg.total;
       } else {
         group.capped = true;
       }
     }
+
+    slots = [];
+    batchChunks = [];
+    batchBytes = 0;
+    nextLineNumber = 1;
+  };
+
+  for (const row of stmt.iterate(
+    ...sqlParams,
+    REGEX_CANDIDATE_CAP + 1,
+  ) as Iterable<JoinedMessageRow>) {
+    totalSeen++;
+    if (totalSeen > REGEX_CANDIDATE_CAP) {
+      hitCandidateCap = true;
+      break;
+    }
+
+    const rowBytes = Buffer.byteLength(row.content, "utf8") + 1;
+    if (slots.length > 0 && batchBytes + rowBytes > REGEX_BATCH_BYTES) {
+      await flushBatch();
+    }
+
+    const lineByteOffsets = computeLineByteOffsets(row.content);
+    const lineCount = lineByteOffsets.length;
+    slots.push({
+      row,
+      startLine: nextLineNumber,
+      endLine: nextLineNumber + lineCount - 1,
+      lineByteOffsets,
+    });
+    batchChunks.push(row.content);
+    batchBytes += rowBytes;
+    nextLineNumber += lineCount;
   }
+
+  if (totalSeen === 0) {
+    // Still validate the regex pattern by running rg on empty stdin so invalid
+    // patterns consistently throw RipgrepError.
+    await runRipgrep(rgArgs, { ...rgBaseOpts, input: "" });
+    return { matches: [], truncatedSessions: 0, truncated: false };
+  }
+
+  await flushBatch();
 
   const allSessionMatches: SessionMatch[] = Array.from(bySession.values())
     .sort((a, b) => b.meta.modified - a.meta.modified)
@@ -648,6 +802,196 @@ async function searchRegexOverMessages(
     truncatedSessions,
     truncated: truncatedSessions > 0 || hitCandidateCap,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: Cross-Turn Multi-Term Session Intersection Fallback
+// ---------------------------------------------------------------------------
+
+interface CrossTurnTermCandidate {
+  sessionMeta: SessionMeta;
+  message: SessionMessage;
+  ranges: MatchRange[];
+  hitCount: number;
+  rank: number;
+}
+
+function searchCrossTurnSessions(
+  db: DatabaseSync,
+  scope: SessionScope,
+  terms: readonly string[],
+  caseSensitive: boolean,
+  prefixLastToken: boolean,
+  roles: MessageRole[],
+  excludedPaths: ReadonlySet<string>,
+  filterOptions: {
+    sessionId?: string;
+    excludeSessionPath?: string;
+    sinceMs?: number;
+    untilMs?: number;
+    neededSessions: number;
+    maxMatchesPerSession: number;
+  },
+): { matches: SessionMatch[]; extraCount: number } {
+  if (terms.length < 2 || filterOptions.neededSessions <= 0) {
+    return { matches: [], extraCount: 0 };
+  }
+
+  const conditions: string[] = [];
+  const baseFilterParams: Array<string | number> = [];
+  appendCommonMessageFilters(conditions, baseFilterParams, scope, {
+    roles,
+    sessionId: filterOptions.sessionId,
+    excludeSessionPath: filterOptions.excludeSessionPath,
+    sinceMs: filterOptions.sinceMs,
+    untilMs: filterOptions.untilMs,
+  });
+  const filterClause =
+    conditions.length > 0 ? ` AND ${conditions.join(" AND ")}` : "";
+
+  const perTermSessionHits: Array<Map<string, CrossTurnTermCandidate>> = [];
+
+  for (let i = 0; i < terms.length; i++) {
+    const term = terms[i]!;
+    const isLast = i === terms.length - 1;
+    const single = buildSingleTermFtsClause(term, {
+      prefixLastToken: prefixLastToken && isLast,
+    });
+    if (!single.matchClause) {
+      return { matches: [], extraCount: 0 };
+    }
+
+    const { cteSql, params: cteParams } = buildFtsHitsCte(
+      roles,
+      single.matchClause,
+      filterClause,
+      baseFilterParams,
+    );
+
+    const sql = `
+      ${cteSql},
+      ranked AS (
+        SELECT
+          h.*,
+          ROW_NUMBER() OVER (
+            PARTITION BY h.session_path
+            ORDER BY h.rank ASC, h.seq ASC
+          ) AS msg_rn
+        FROM hits h
+      )
+      SELECT *
+      FROM ranked
+      WHERE msg_rn <= 3
+      ORDER BY rank ASC
+      LIMIT 400
+    `;
+
+    const rows = db
+      .prepare(sql)
+      .all(...cteParams) as unknown as JoinedMessageRow[];
+    const termMap = new Map<string, CrossTurnTermCandidate>();
+
+    for (const row of rows) {
+      if (excludedPaths.has(row.session_path)) continue;
+      if (termMap.has(row.session_path)) continue;
+
+      const hit = literalHits(
+        row.content,
+        term,
+        caseSensitive,
+        MAX_RANGES_PER_DOCUMENT,
+      );
+      if (hit.total === 0 || hit.ranges.length === 0) continue;
+
+      termMap.set(row.session_path, {
+        sessionMeta: rowToMetaFromJoined(row),
+        message: rowToSessionMessage(row),
+        ranges: hit.ranges,
+        hitCount: hit.total,
+        rank: row.rank ?? 0,
+      });
+    }
+
+    if (termMap.size === 0) {
+      return { matches: [], extraCount: 0 };
+    }
+    perTermSessionHits.push(termMap);
+  }
+
+  // Intersect sessions matched across every individual term.
+  const [firstMap, ...restMaps] = perTermSessionHits;
+  if (!firstMap) return { matches: [], extraCount: 0 };
+
+  const intersected: Array<{
+    score: number;
+    modified: number;
+    sessionMatch: SessionMatch;
+  }> = [];
+
+  for (const [sessionPath, firstCandidate] of firstMap.entries()) {
+    const termCandidates: CrossTurnTermCandidate[] = [firstCandidate];
+    let matchedAll = true;
+
+    for (const otherMap of restMaps) {
+      const candidate = otherMap.get(sessionPath);
+      if (!candidate) {
+        matchedAll = false;
+        break;
+      }
+      termCandidates.push(candidate);
+    }
+
+    if (!matchedAll) continue;
+
+    // Deduplicate messages if two terms hit the same seq, merging their ranges.
+    const bySeq = new Map<number, DocumentMatch>();
+    let score = 0;
+
+    for (const tc of termCandidates) {
+      score += tc.rank;
+      const existing = bySeq.get(tc.message.seq);
+      if (existing) {
+        existing.ranges = mergeRanges(
+          [...existing.ranges, ...tc.ranges],
+          MAX_RANGES_PER_DOCUMENT,
+        );
+        existing.hitCount += tc.hitCount;
+      } else {
+        bySeq.set(tc.message.seq, {
+          message: tc.message,
+          ranges: tc.ranges,
+          hitCount: tc.hitCount,
+        });
+      }
+    }
+
+    const sortedDocs = Array.from(bySeq.values())
+      .sort((a, b) => a.message.seq - b.message.seq)
+      .slice(0, filterOptions.maxMatchesPerSession);
+    const totalHits = sortedDocs.reduce((sum, dm) => sum + dm.hitCount, 0);
+
+    intersected.push({
+      score,
+      modified: firstCandidate.sessionMeta.modified,
+      sessionMatch: {
+        session: firstCandidate.sessionMeta,
+        matches: sortedDocs,
+        hitCount: totalHits,
+        capped: bySeq.size > filterOptions.maxMatchesPerSession,
+      },
+    });
+  }
+
+  intersected.sort((a, b) => a.score - b.score || b.modified - a.modified);
+
+  const chosen = intersected
+    .slice(0, filterOptions.neededSessions)
+    .map((item) => item.sessionMatch);
+  const extraCount = Math.max(
+    0,
+    intersected.length - filterOptions.neededSessions,
+  );
+  return { matches: chosen, extraCount };
 }
 
 /**
@@ -681,6 +1025,7 @@ export async function searchSessions(
       roles,
       {
         sessionId: options.sessionId,
+        excludeSessionPath: options.excludeSessionPath,
         sinceMs,
         untilMs,
         limit,
@@ -691,9 +1036,10 @@ export async function searchSessions(
     );
   }
 
+  const prefixLastToken = options.prefixLastToken ?? false;
   const built = buildFtsQuery(query.needle, {
     caseSensitive: query.caseSensitive,
-    prefixLastToken: options.prefixLastToken ?? false,
+    prefixLastToken,
   });
 
   if (built.terms.length === 0) {
@@ -705,6 +1051,7 @@ export async function searchSessions(
   appendCommonMessageFilters(conditions, sqlParams, scope, {
     roles,
     sessionId: options.sessionId,
+    excludeSessionPath: options.excludeSessionPath,
     sinceMs,
     untilMs,
   });
@@ -712,8 +1059,6 @@ export async function searchSessions(
   let rows: JoinedMessageRow[];
 
   if (built.matchClause) {
-    // Pull enough per-session candidates when exact case/punctuation
-    // post-filtering is needed so false-positive FTS hits do not hide real ones.
     const perSessionCandidateCap = built.needsExactVerify
       ? Math.max(maxMatchesPerSession * 10, 200)
       : Math.max(maxMatchesPerSession + 1, 20);
@@ -724,31 +1069,15 @@ export async function searchSessions(
     const filterClause =
       conditions.length > 0 ? ` AND ${conditions.join(" AND ")}` : "";
 
+    const { cteSql, params: cteParams } = buildFtsHitsCte(
+      roles,
+      built.matchClause,
+      filterClause,
+      sqlParams,
+    );
+
     const sql = `
-      WITH hits AS MATERIALIZED (
-        SELECT
-          m.rowid,
-          m.session_path,
-          m.session_id,
-          m.seq,
-          m.entry_id,
-          m.parent_id,
-          m.role,
-          m.timestamp,
-          m.content,
-          s.id AS s_id,
-          s.cwd AS s_cwd,
-          s.name AS s_name,
-          s.title AS s_title,
-          s.created_at AS s_created_at,
-          s.modified_at AS s_modified_at,
-          s.message_count AS s_message_count,
-          bm25(messages_fts) AS rank
-        FROM messages_fts
-        JOIN messages m ON m.rowid = messages_fts.rowid
-        JOIN sessions s ON s.path = m.session_path
-        WHERE messages_fts.tokens MATCH ?${filterClause}
-      ),
+      ${cteSql},
       per_session AS (
         SELECT
           session_path,
@@ -788,13 +1117,11 @@ export async function searchSessions(
     rows = db
       .prepare(sql)
       .all(
-        built.matchClause,
-        ...sqlParams,
+        ...cteParams,
         maxSessionsToFetch,
         perSessionCandidateCap,
       ) as unknown as JoinedMessageRow[];
   } else {
-    // Pure punctuation query (e.g. "===" or "->"): fall back to SQL LIKE.
     for (const term of built.terms) {
       conditions.push("m.content LIKE ? ESCAPE '\\'");
       sqlParams.push(`%${escapeSqlLike(term)}%`);
@@ -807,6 +1134,7 @@ export async function searchSessions(
         `SELECT m.session_path, m.session_id, m.seq, m.entry_id, m.parent_id,
                 m.role, m.timestamp, m.content,
                 s.id AS s_id, s.cwd AS s_cwd, s.name AS s_name, s.title AS s_title,
+                s.parent_session AS s_parent_session, s.summary AS s_summary,
                 s.created_at AS s_created_at, s.modified_at AS s_modified_at,
                 s.message_count AS s_message_count
          FROM messages m
@@ -865,13 +1193,38 @@ export async function searchSessions(
   }
 
   const ordered = Array.from(groups.values()).sort((a, b) => a.order - b.order);
-  const truncatedSessions = Math.max(0, ordered.length - limit);
+  let truncatedSessions = Math.max(0, ordered.length - limit);
   const chosen: SessionMatch[] = ordered.slice(0, limit).map((g) => ({
     session: g.meta,
     matches: g.matches,
     hitCount: g.hitCount,
     capped: g.capped,
   }));
+
+  // Stage 2: Cross-turn session intersection for multi-word queries when
+  // single-message matches did not fill the requested session limit.
+  if (built.terms.length > 1 && chosen.length < limit) {
+    const excludedPaths = new Set(chosen.map((c) => c.session.path));
+    const crossTurn = searchCrossTurnSessions(
+      db,
+      scope,
+      built.terms,
+      query.caseSensitive,
+      prefixLastToken,
+      roles,
+      excludedPaths,
+      {
+        sessionId: options.sessionId,
+        excludeSessionPath: options.excludeSessionPath,
+        sinceMs,
+        untilMs,
+        neededSessions: limit - chosen.length,
+        maxMatchesPerSession,
+      },
+    );
+    chosen.push(...crossTurn.matches);
+    truncatedSessions += crossTurn.extraCount;
+  }
 
   return {
     matches: chosen,
@@ -906,7 +1259,7 @@ function resolveSingleSession(
 
   const rows = db
     .prepare(
-      `SELECT path, id, cwd, name, title, created_at, modified_at, message_count
+      `SELECT path, id, cwd, name, title, parent_session, summary, created_at, modified_at, message_count
        FROM sessions
        WHERE ${conditions.join(" AND ")}
        ORDER BY modified_at DESC
@@ -918,7 +1271,6 @@ function resolveSingleSession(
     throw new Error(`Session not found: '${sessionId}'`);
   }
 
-  // Prefer exact id or path match when multiple partial matches exist.
   const exact = rows.find(
     (r) => r.id.toLowerCase() === qId || r.path.toLowerCase() === qId,
   );
@@ -989,8 +1341,6 @@ function collectActiveBranchEntryIds(
     return latestBranch;
   }
 
-  // Anchor lies on a non-latest branch: find the latest descendant whose
-  // ancestor chain passes through `anchorEntryId` so `after` still works.
   for (let i = allRows.length - 1; i >= 0; i--) {
     const candidate = allRows[i]!.entry_id;
     if (candidate === "") continue;

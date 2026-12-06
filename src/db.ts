@@ -1,12 +1,16 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { SessionScope, SessionsQueryResult } from "./types";
+import type { MessageRole, SessionScope, SessionsQueryResult } from "./types";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 export const DB_FILENAME = ".session-search.db";
 
 const dbCache = new Map<string, DatabaseSync>();
+
+export function isToolRole(role: MessageRole): boolean {
+  return role === "tool_call" || role === "tool_result";
+}
 
 function dbPathFor(sessionDir: string): string {
   return join(resolve(sessionDir), DB_FILENAME);
@@ -27,6 +31,8 @@ function initializeSchema(db: DatabaseSync): void {
 
   if (currentVersion !== SCHEMA_VERSION) {
     db.exec(`
+      DROP TABLE IF EXISTS conversation_fts;
+      DROP TABLE IF EXISTS tools_fts;
       DROP TABLE IF EXISTS messages_fts;
       DROP TABLE IF EXISTS messages;
       DROP TABLE IF EXISTS sessions;
@@ -41,6 +47,8 @@ function initializeSchema(db: DatabaseSync): void {
       cwd TEXT NOT NULL,
       name TEXT,
       title TEXT NOT NULL,
+      parent_session TEXT,
+      summary TEXT,
       created_at INTEGER NOT NULL,
       modified_at INTEGER NOT NULL,
       message_count INTEGER NOT NULL DEFAULT 0,
@@ -80,7 +88,14 @@ function initializeSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_messages_timestamp
       ON messages(timestamp);
 
-    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    CREATE VIRTUAL TABLE IF NOT EXISTS conversation_fts USING fts5(
+      tokens,
+      content = '',
+      contentless_delete = 1,
+      tokenize = 'unicode61'
+    );
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS tools_fts USING fts5(
       tokens,
       content = '',
       contentless_delete = 1,
@@ -146,18 +161,25 @@ export function closeAllDatabases(): void {
 }
 
 /**
- * Deletes a session and its indexed messages/FTS entries using B-Tree
- * `idx_messages_session_seq` rowid lookup (never full-scans messages_fts).
+ * Deletes a session and its indexed messages + FTS entries using B-Tree
+ * `idx_messages_session_seq` rowid lookup (never full-scans FTS virtual tables).
  */
 export function deleteSessionRows(db: DatabaseSync, sessionPath: string): void {
-  const rowIds = db
-    .prepare("SELECT rowid FROM messages WHERE session_path = ?")
-    .all(sessionPath) as Array<{ rowid: number }>;
+  const rows = db
+    .prepare("SELECT rowid, role FROM messages WHERE session_path = ?")
+    .all(sessionPath) as Array<{ rowid: number; role: MessageRole }>;
 
-  if (rowIds.length > 0) {
-    const deleteFts = db.prepare("DELETE FROM messages_fts WHERE rowid = ?");
-    for (const row of rowIds) {
-      deleteFts.run(row.rowid);
+  if (rows.length > 0) {
+    const deleteConvFts = db.prepare(
+      "DELETE FROM conversation_fts WHERE rowid = ?",
+    );
+    const deleteToolsFts = db.prepare("DELETE FROM tools_fts WHERE rowid = ?");
+    for (const row of rows) {
+      if (isToolRole(row.role)) {
+        deleteToolsFts.run(row.rowid);
+      } else {
+        deleteConvFts.run(row.rowid);
+      }
     }
     db.prepare("DELETE FROM messages WHERE session_path = ?").run(sessionPath);
   }
@@ -176,14 +198,12 @@ function stripSqlCommentsAndLiterals(sql: string): string {
   while (i < n) {
     const ch = sql[i]!;
     const next = sql[i + 1];
-    // Single-line comment
     if (ch === "-" && next === "-") {
       i += 2;
       while (i < n && sql[i] !== "\n") i++;
       out += " ";
       continue;
     }
-    // Block comment
     if (ch === "/" && next === "*") {
       i += 2;
       while (i < n && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
@@ -191,7 +211,6 @@ function stripSqlCommentsAndLiterals(sql: string): string {
       out += " ";
       continue;
     }
-    // Single-quoted string literal
     if (ch === "'") {
       i++;
       while (i < n) {
@@ -207,7 +226,6 @@ function stripSqlCommentsAndLiterals(sql: string): string {
       out += "''";
       continue;
     }
-    // Double-quoted identifier
     if (ch === '"') {
       out += ch;
       i++;
@@ -328,7 +346,7 @@ export function executeReadOnlySql(
       const escapedCwd = escapeSqlLiteral(scope.cwd);
       roDb.exec(`
         CREATE TEMP VIEW sessions AS
-          SELECT path, id, cwd, name, title, created_at, modified_at, message_count
+          SELECT path, id, cwd, name, title, parent_session, summary, created_at, modified_at, message_count
           FROM main.sessions
           WHERE cwd = ${escapedCwd};
         CREATE TEMP VIEW messages AS

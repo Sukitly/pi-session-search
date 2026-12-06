@@ -7,8 +7,20 @@ import type { MessageRole, SessionMessage, SessionMeta } from "../src/types";
 
 export const T0 = "2026-01-01T00:00:00.000Z";
 
-export function header(id: string, cwd: string, timestamp = T0): string {
-  return JSON.stringify({ type: "session", version: 3, id, timestamp, cwd });
+export function header(
+  id: string,
+  cwd: string,
+  timestamp = T0,
+  parentSession?: string,
+): string {
+  return JSON.stringify({
+    type: "session",
+    version: 3,
+    id,
+    timestamp,
+    cwd,
+    ...(parentSession ? { parentSession } : {}),
+  });
 }
 
 let counter = 0;
@@ -172,6 +184,37 @@ export function sessionInfoLine(name: string | undefined): string {
     parentId: null,
     timestamp: T0,
     name,
+  });
+}
+
+export function compactionLine(
+  summary: string,
+  at = T0,
+  options: { id?: string; parentId?: string | null } = {},
+): string {
+  return JSON.stringify({
+    type: "compaction",
+    id: options.id ?? nextEntryId(),
+    parentId: options.parentId ?? null,
+    timestamp: at,
+    summary,
+    firstKeptEntryId: "e1",
+    tokensBefore: 50000,
+  });
+}
+
+export function branchSummaryLine(
+  summary: string,
+  at = T0,
+  options: { id?: string; parentId?: string | null } = {},
+): string {
+  return JSON.stringify({
+    type: "branch_summary",
+    id: options.id ?? nextEntryId(),
+    parentId: options.parentId ?? null,
+    timestamp: at,
+    fromId: "e0",
+    summary,
   });
 }
 

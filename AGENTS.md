@@ -12,8 +12,8 @@
 - The user-facing command is `/rs` (resume with search).
 - The agent-facing tools are `sessions_list`, `sessions_search`, `sessions_read`, and `sessions_query`, targeting Pi 1.8.0 (`defineTool`, `outputSchema`, `structuredContent`, `annotations`, `executionMode: "parallel"`).
 - Follow pi's current-project session scope consistently across `/rs` and all agent tools. Do not scan the entire machine or silently include other projects.
-- Index `user`, `assistant`, `tool_call`, and `tool_result` messages (excluding `system` prompts, `thinking` blocks, and base64 images). `/rs` and default searches cover `user` and `assistant` only; agent tools can opt into tool trajectories with `includeTools: true` or explicit `role` filters.
-- SQLite FTS5 (`content='', contentless_delete=1`) with frequency-preserving tokenization and BM25 ranking is the default. Regex (`re:`) runs through ripgrep over indexed message content.
+- Index `user`, `assistant`, `summary` (`compaction` and `branch_summary`), `tool_call`, and `tool_result` messages (excluding `system` prompts, `thinking` blocks, base64 images, and self-search tool echo). Store `parentSession` lineage and latest compaction `summary` on `sessions` as L1 scent. `/rs` and default searches cover `user`, `assistant`, and `summary`; agent tools can opt into tool trajectories with `includeTools: true` or explicit `role` filters.
+- Separate SQLite FTS5 tables (`conversation_fts` for `user`/`assistant`/`summary` and `tools_fts` for `tool_call`/`tool_result`, both `content='', contentless_delete=1`) with frequency-preserving tokenization, CamelCase sub-word splitting, and cross-turn multi-word fallback. Regex (`re:`) runs via streaming multiline ripgrep over indexed message content.
 - Group results by session, preserve untruncated hit counts, and expose `seq`, `entryId`, and timestamps so agents can follow up with verbatim window reads.
 - Resume the selected existing session through pi's supported `ctx.switchSession()` API. Do not create a replacement session.
 - All operations over `.jsonl` session files are strictly read-only. Never rewrite session files or send contents to external services.

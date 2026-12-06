@@ -3,17 +3,33 @@ import { normalizeCwd } from "./sessions";
 import type { MessageRole, SessionMessage } from "./types";
 
 export const MAX_TITLE_CHARS = 300;
-export const MAX_TOOL_TEXT_CHARS = 16_000;
+export const MAX_TOOL_TEXT_CHARS = 4_000;
+export const MAX_SUMMARY_TEXT_CHARS = 8_000;
+export const MAX_SESSION_SUMMARY_CHARS = 2_000;
 
 const READ_CHUNK_BYTES = 64 * 1024;
 const NEWLINE_BYTE = 0x0a;
 const CR_BYTE = 0x0d;
+
+/**
+ * Skip indexing calls/results of this extension's own read-only search tools
+ * to prevent self-referential search echo and duplicate snippet inflation.
+ */
+export const SELF_SEARCH_TOOL_NAMES = new Set<string>([
+  "sessions_list",
+  "sessions_search",
+  "sessions_read",
+  "sessions_query",
+  "session_search",
+]);
 
 export interface SessionMetaState {
   id?: string;
   cwd: string;
   name?: string;
   title?: string;
+  parentSession?: string;
+  summary?: string;
   createdAt?: number;
   lastActivity?: number;
   conversationCount: number;
@@ -50,7 +66,7 @@ function truncateText(text: string, maxChars: number): string {
 
 function parseEntryTimestamp(
   entryTimestamp: unknown,
-  messageTimestamp: unknown,
+  messageTimestamp?: unknown,
 ): number | undefined {
   if (typeof entryTimestamp === "string") {
     const parsed = Date.parse(entryTimestamp);
@@ -91,6 +107,8 @@ function extractToolCalls(content: unknown): string[] {
       typeof block.name === "string" && block.name.trim() !== ""
         ? block.name.trim()
         : "unknown";
+    if (SELF_SEARCH_TOOL_NAMES.has(name)) continue;
+
     let argsStr = "";
     if (block.arguments !== undefined) {
       try {
@@ -116,16 +134,16 @@ function extractToolCalls(content: unknown): string[] {
  */
 function shouldParseLine(line: string): boolean {
   if (!line.startsWith("{")) return false;
-  // Fast path for pi's standard serialization order: {"type":"...
   const typePrefix = line.slice(0, 48);
   if (typePrefix.startsWith('{"type":"')) {
     return (
       typePrefix.startsWith('{"type":"message"') ||
       typePrefix.startsWith('{"type":"session"') ||
-      typePrefix.startsWith('{"type":"session_info"')
+      typePrefix.startsWith('{"type":"session_info"') ||
+      typePrefix.startsWith('{"type":"compaction"') ||
+      typePrefix.startsWith('{"type":"branch_summary"')
     );
   }
-  // Non-standard key ordering: fall back to JSON.parse.
   return true;
 }
 
@@ -151,6 +169,12 @@ function parseEntryLine(
     if (isFirstLineOfFile && typeof entry.id === "string" && entry.id !== "") {
       state.id = entry.id;
       state.cwd = typeof entry.cwd === "string" ? normalizeCwd(entry.cwd) : "";
+      if (
+        typeof entry.parentSession === "string" &&
+        entry.parentSession.trim() !== ""
+      ) {
+        state.parentSession = entry.parentSession.trim();
+      }
       if (typeof entry.timestamp === "string") {
         const created = Date.parse(entry.timestamp);
         if (!Number.isNaN(created)) state.createdAt = created;
@@ -169,23 +193,13 @@ function parseEntryLine(
     return true;
   }
 
-  if (entry.type !== "message") return true;
-
-  const message = entry.message;
-  if (!isRecord(message) || typeof message.role !== "string") return true;
-
   const entryId = typeof entry.id === "string" ? entry.id : "";
   const parentId =
     typeof entry.parentId === "string" && entry.parentId !== ""
       ? entry.parentId
       : undefined;
-  const timestamp =
-    parseEntryTimestamp(entry.timestamp, message.timestamp) ??
-    state.lastActivity ??
-    state.createdAt ??
-    0;
 
-  const pushMessage = (role: MessageRole, text: string) => {
+  const pushMessage = (role: MessageRole, timestamp: number, text: string) => {
     messages.push({
       seq: seqRef.value++,
       entryId,
@@ -195,6 +209,47 @@ function parseEntryLine(
       text,
     });
   };
+
+  if (entry.type === "compaction" || entry.type === "branch_summary") {
+    const rawSummary =
+      typeof entry.summary === "string" ? entry.summary.trim() : "";
+    if (rawSummary === "") return true;
+
+    const timestamp =
+      parseEntryTimestamp(entry.timestamp) ??
+      state.lastActivity ??
+      state.createdAt ??
+      0;
+
+    if (entry.type === "compaction") {
+      state.summary = rawSummary.slice(0, MAX_SESSION_SUMMARY_CHARS);
+      const formatted = `[compaction summary]\n${rawSummary}`;
+      pushMessage(
+        "summary",
+        timestamp,
+        truncateText(formatted, MAX_SUMMARY_TEXT_CHARS),
+      );
+    } else {
+      const formatted = `[branch summary]\n${rawSummary}`;
+      pushMessage(
+        "summary",
+        timestamp,
+        truncateText(formatted, MAX_SUMMARY_TEXT_CHARS),
+      );
+    }
+    return true;
+  }
+
+  if (entry.type !== "message") return true;
+
+  const message = entry.message;
+  if (!isRecord(message) || typeof message.role !== "string") return true;
+
+  const timestamp =
+    parseEntryTimestamp(entry.timestamp, message.timestamp) ??
+    state.lastActivity ??
+    state.createdAt ??
+    0;
 
   if (message.role === "user") {
     if (timestamp > 0) {
@@ -209,7 +264,7 @@ function parseEntryLine(
         }
       }
       state.conversationCount++;
-      pushMessage("user", text);
+      pushMessage("user", timestamp, text);
     }
     return true;
   }
@@ -221,26 +276,31 @@ function parseEntryLine(
     const text = extractTextBlocks(message.content);
     if (text !== "") {
       state.conversationCount++;
-      pushMessage("assistant", text);
+      pushMessage("assistant", timestamp, text);
     }
     const toolCalls = extractToolCalls(message.content);
     for (const callText of toolCalls) {
-      pushMessage("tool_call", callText);
+      pushMessage("tool_call", timestamp, callText);
     }
     return true;
   }
 
   if (message.role === "toolResult") {
-    // Tool results do not advance session lastActivity (matches pi /resume).
+    const toolName =
+      typeof message.toolName === "string" && message.toolName.trim() !== ""
+        ? message.toolName.trim()
+        : "tool";
+    if (SELF_SEARCH_TOOL_NAMES.has(toolName)) return true;
+
     const rawText = extractTextBlocks(message.content);
     if (rawText !== "") {
-      const toolName =
-        typeof message.toolName === "string" && message.toolName.trim() !== ""
-          ? message.toolName.trim()
-          : "tool";
       const errorTag = message.isError === true ? " (error)" : "";
       const formatted = `[tool_result: ${toolName}${errorTag}] ${rawText}`;
-      pushMessage("tool_result", truncateText(formatted, MAX_TOOL_TEXT_CHARS));
+      pushMessage(
+        "tool_result",
+        timestamp,
+        truncateText(formatted, MAX_TOOL_TEXT_CHARS),
+      );
     }
     return true;
   }
@@ -253,9 +313,6 @@ function parseEntryLine(
  * Streams a session JSONL file starting from `startOffset`, tracking exact
  * byte offsets at newline boundaries so active sessions can be incrementally
  * appended without re-reading prior content.
- *
- * If a trailing line lacks a newline and fails JSON.parse (in-flight write),
- * `nextOffset` stops before that incomplete line so the next sync picks it up.
  */
 export async function parseSessionIncremental(
   input: IncrementalParseInput,
@@ -271,7 +328,6 @@ export async function parseSessionIncremental(
   let lineIndex = input.startOffset === 0 ? 0 : 1;
   let aborted = false;
 
-  // Residual bytes from the previous chunk that did not yet hit a newline.
   let pendingChunks: Buffer[] = [];
   let pendingBytes = 0;
   let committedOffset = input.startOffset;
@@ -299,7 +355,6 @@ export async function parseSessionIncremental(
       while (scanStart < bytesRead) {
         const nlPos = chunk.indexOf(NEWLINE_BYTE, scanStart);
         if (nlPos === -1) {
-          // Copy remainder because readBuffer is reused on the next read.
           const tail = Buffer.from(chunk.subarray(scanStart, bytesRead));
           pendingChunks.push(tail);
           pendingBytes += tail.length;
@@ -332,7 +387,6 @@ export async function parseSessionIncremental(
         committedOffset = offset + nlPos + 1;
         scanStart = nlPos + 1;
 
-        // If line 1 is not a valid pi session header, bail out immediately.
         if (isFirstLine && state.id === undefined) {
           return {
             state,
@@ -347,7 +401,6 @@ export async function parseSessionIncremental(
       offset += bytesRead;
     }
 
-    // Handle a trailing line without a final newline.
     if (!aborted && pendingBytes > 0) {
       const trailingBuf = Buffer.concat(pendingChunks, pendingBytes);
       const lineEnd =
@@ -371,8 +424,6 @@ export async function parseSessionIncremental(
         if (parsedOk) {
           committedOffset = offset;
         }
-        // If JSON.parse failed on an unterminated trailing line, leave
-        // committedOffset before it so the next sync retries once flushed.
       }
     }
   } finally {
@@ -416,8 +467,6 @@ export async function readSessionParentMap(
         : buf.length;
     const text = buf.subarray(0, lineEnd).toString("utf8").trim();
     if (text === "" || !text.startsWith("{")) return;
-    // Fast regex extraction for id & parentId in the entry prefix avoids
-    // JSON.parse on multi-megabyte image or system prompt lines.
     const prefix = text.slice(0, 512);
     const idMatch = /"id":"([^"]+)"/.exec(prefix);
     if (!idMatch?.[1]) return;

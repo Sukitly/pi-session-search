@@ -11,9 +11,10 @@ Provides both:
 
 ## Features
 
-- **True Okapi BM25 Ranking**: Frequency-preserving, order-preserving tokenization into SQLite FTS5 (`content='', contentless_delete=1`) with session-level aggregation.
-- **Exact CJK + Code Matching**: Ordered CJK bi-grams with trailing-character coverage for 100% single-char recall and contiguous multi-char phrase matching, paired with exact post-verification for smart case sensitivity and punctuation/code literals (`src/db.ts`, `C++`, `===`).
-- **Append-Only Byte-Offset Indexing**: Tracks `indexed_offset`, inode, and tail fingerprint so active sessions append only newly written bytes without deleting or re-parsing prior history.
+- **True Okapi BM25 Ranking**: Frequency-preserving, order-preserving tokenization into separate SQLite FTS5 tables (`conversation_fts` for `user`/`assistant`/`summary`, `tools_fts` for `tool_call`/`tool_result`, both `content='', contentless_delete=1`) so tool outputs never dilute conversation IDF weights.
+- **L1 Session Scent**: Automatically indexes Pi `compaction` and `branch_summary` entries (`role: "summary"`) and exposes latest compaction `summaryPreview` plus `parentSession` (`/fork`, `/clone`) lineage on `sessions_list` and `sessions_search`.
+- **Exact CJK + Code + Cross-Turn Matching**: Ordered CJK bi-grams with trailing-character coverage, CamelCase sub-word splitting (`effect` matches `useEffect`), exact smart-case and punctuation post-verification, and cross-turn multi-word intersection fallback within the same session.
+- **Append-Only Byte-Offset Indexing**: Tracks `indexed_offset`, inode, and tail fingerprint with per-directory single-flight deduplication so parallel tool calls share one sync pass and active sessions append only newly written bytes.
 - **Zero External Runtime Dependencies**: Uses Node 22.5+ built-in `node:sqlite`. Optional `rg` (ripgrep) enables `re:<pattern>` regex queries.
 - **Strict Current-Project Isolation**: Unified scope resolution across `/rs`, search, window reads, and read-only SQL (enforced via shadowing `TEMP VIEW` + `PRAGMA query_only = ON` on custom `--session-dir`).
 
@@ -55,20 +56,20 @@ pi -e /path/to/pi-session-search
 
 ### Agent Tools
 
-| Tool              | Purpose                                                                                    | Key Parameters                                                                                                                           |
-| ----------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `sessions_list`   | List sessions in current project scope                                                     | `limit`, `offset`, `since`, `until`                                                                                                      |
-| `sessions_search` | BM25 / `re:` regex search with `seq`, `entryId`, timestamps, snippets, optional `fullText` | `query`, `sessionId`, `role`, `includeTools`, `since`, `until`, `limit`, `maxMatchesPerSession`, `snippetContext`, `includeFullText`     |
-| `sessions_read`   | Read verbatim message windows from a session                                               | `sessionId`, `fromSeq`, `toSeq`, `aroundEntryId`, `before`, `after`, `limit`, `role`, `includeTools`, `branchOnly`, `maxCharsPerMessage` |
-| `sessions_query`  | Run read-only SQLite `SELECT` / `WITH` / `EXPLAIN` queries over `sessions` and `messages`  | `sql`, `limit`, `maxCellChars`                                                                                                           |
+| Tool              | Purpose                                                                                               | Key Parameters                                                                                                                                                |
+| ----------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sessions_list`   | List sessions with `parentSession` and compaction `summaryPreview`                                    | `limit`, `offset`, `since`, `until`                                                                                                                           |
+| `sessions_search` | BM25 / streaming multiline `re:` regex search with `seq`, `entryId`, timestamps, snippets, `fullText` | `query`, `sessionId`, `excludeCurrentSession`, `role`, `includeTools`, `since`, `until`, `limit`, `maxMatchesPerSession`, `snippetContext`, `includeFullText` |
+| `sessions_read`   | Read verbatim message windows from a session                                                          | `sessionId`, `fromSeq`, `toSeq`, `aroundEntryId`, `before`, `after`, `limit`, `role`, `includeTools`, `branchOnly`, `maxCharsPerMessage`                      |
+| `sessions_query`  | Run read-only SQLite `SELECT` / `WITH` / `EXPLAIN` queries over `sessions` and `messages`             | `sql`, `limit`, `maxCellChars`                                                                                                                                |
 
 ---
 
 ## What is Indexed
 
 - Current-project sessions matching Pi's `/resume` scope (custom `--session-dir` filters by normalized header `cwd`).
-- `user`, `assistant`, `tool_call`, and `tool_result` messages (excluding `system` prompt entries, `thinking` blocks, and base64 images; oversized tool payloads are capped at 16,000 chars).
-- `/rs` and default `sessions_search` / `sessions_read` cover `user` and `assistant` messages only. Pass `includeTools: true` or an explicit `role` filter to inspect tool trajectories.
+- `user`, `assistant`, `summary` (`compaction` and `branch_summary`), `tool_call`, and `tool_result` messages (excluding `system` prompt entries, `thinking` blocks, base64 images, and self-search tool echo; oversized tool payloads are capped at 4,000 chars).
+- `/rs` and default `sessions_search` / `sessions_read` cover `user`, `assistant`, and `summary` messages only. Pass `includeTools: true` or an explicit `role` filter to inspect tool trajectories.
 - Every branch in the session file is indexed; `sessions_read` supports `branchOnly: true` to follow `parentId` links across non-message tree entries and exclude abandoned `/tree` branches.
 - All operations over `.jsonl` files are read-only. The local cache (`.session-search.db`) can be deleted at any time and rebuilds automatically.
 

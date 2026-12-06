@@ -2,6 +2,7 @@ import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { syncIndex } from "./indexer";
 import {
   formatSnippetItem,
+  formatSummaryPreview,
   listSessionsFromDb,
   parseQuery,
   querySessionsSql,
@@ -49,6 +50,12 @@ function formatListMarkdown(result: SessionsListResult): string {
     lines.push(
       `  ID: \`${s.id}\` | Modified: ${s.modifiedAt.slice(0, 19).replace("T", " ")}Z | Messages: ${s.messageCount} | Path: \`${s.path}\``,
     );
+    if (s.parentSession) {
+      lines.push(`  Parent: \`${s.parentSession}\``);
+    }
+    if (s.summaryPreview) {
+      lines.push(`  Summary: ${s.summaryPreview}`);
+    }
   }
 
   return lines.join("\n").trim();
@@ -71,6 +78,12 @@ function formatSearchMarkdown(result: SessionsSearchResult): string {
     lines.push(
       `- ID: \`${session.id}\` | Modified: ${session.modifiedAt.slice(0, 10)} | Hits: ${session.hitCount}${capPart} | Path: \`${session.path}\``,
     );
+    if (session.parentSession) {
+      lines.push(`- Parent: \`${session.parentSession}\``);
+    }
+    if (session.summaryPreview) {
+      lines.push(`- Summary: ${session.summaryPreview}`);
+    }
 
     for (const m of session.matches) {
       const ts = m.timestamp.slice(0, 19).replace("T", " ");
@@ -107,8 +120,11 @@ function formatReadMarkdown(result: SessionsReadResult): string {
     `### ${s.title}${namePart}`,
     `- ID: \`${s.id}\` | Path: \`${s.path}\` | Window: ${rangeStr} (${result.returned}/${result.totalMessages} filtered messages)`,
     `- Navigation: hasMoreBefore=${result.hasMoreBefore}, hasMoreAfter=${result.hasMoreAfter}`,
-    "",
   ];
+  if (s.parentSession) {
+    lines.push(`- Parent: \`${s.parentSession}\``);
+  }
+  lines.push("");
 
   for (const m of result.messages) {
     const ts = m.timestamp.slice(0, 19).replace("T", " ");
@@ -153,9 +169,9 @@ export const sessionsListTool = defineTool({
   name: "sessions_list",
   label: "List Sessions",
   description:
-    "List past pi sessions in the current project scope, ordered by most recent activity, with optional date bounds (since/until) and pagination (limit/offset).",
+    "List past pi sessions in the current project scope, ordered by most recent activity, with optional date bounds (since/until), pagination (limit/offset), parentSession lineage, and compaction summary previews.",
   promptSnippet:
-    "List past sessions in the current project with IDs, titles, timestamps, and message counts",
+    "List past sessions in the current project with IDs, titles, compaction summaries, timestamps, and message counts",
   parameters: SessionsListParamsSchema,
   outputSchema: SessionsListResultSchema,
   annotations: READ_ONLY_ANNOTATIONS,
@@ -186,7 +202,7 @@ export const sessionsSearchTool = defineTool({
   name: "sessions_search",
   label: "Search Sessions",
   description:
-    "Search past pi session transcripts in the current project using SQLite FTS5 BM25 ranking (or ripgrep regex with 're:<pattern>'). Smart case: uppercase characters enable case-sensitive matching. Returns session metadata, seq numbers, entryIds, timestamps, snippets, and optional fullText.",
+    "Search past pi session transcripts in the current project using SQLite FTS5 BM25 ranking (or ripgrep regex with 're:<pattern>'). Supports smart case, CamelCase sub-word matching, cross-turn multi-word fallback, compaction/branch summaries, and optional tool trajectories.",
   promptSnippet:
     "Search past sessions with SQLite FTS5 BM25 or 're:' regex; follow up with sessions_read to inspect surrounding turns",
   promptGuidelines: [
@@ -220,10 +236,14 @@ export const sessionsSearchTool = defineTool({
     const maxMatches = params.maxMatchesPerSession ?? 5;
     const snippetContext = params.snippetContext ?? 120;
     const includeFullText = params.includeFullText ?? false;
+    const excludeSessionPath = params.excludeCurrentSession
+      ? ctx.sessionManager?.getSessionFile?.()
+      : undefined;
 
     const searchOutcome = await searchSessions(db, scope, {
       query: parsedQuery,
       sessionId: params.sessionId,
+      excludeSessionPath,
       role: params.role ?? "all",
       includeTools: params.includeTools ?? false,
       since: params.since,
@@ -263,6 +283,8 @@ export const sessionsSearchTool = defineTool({
         name: item.session.name,
         title: item.session.title,
         path: item.session.path,
+        parentSession: item.session.parentSession,
+        summaryPreview: formatSummaryPreview(item.session.summary),
         modifiedAt: new Date(item.session.modified).toISOString(),
         messageCount: item.session.messageCount,
         hitCount: item.hitCount,

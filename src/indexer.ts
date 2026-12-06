@@ -1,6 +1,7 @@
 import { open } from "node:fs/promises";
+import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { deleteSessionRows, getSessionDatabase } from "./db";
+import { deleteSessionRows, getSessionDatabase, isToolRole } from "./db";
 import { parseSessionIncremental, type SessionMetaState } from "./parser";
 import { listSessionFiles, type SessionFileInfo } from "./sessions";
 import { encodeTokensForFts } from "./tokenizer";
@@ -14,6 +15,8 @@ interface ExistingSessionRow {
   cwd: string;
   name: string | null;
   title: string;
+  parent_session: string | null;
+  summary: string | null;
   created_at: number;
   modified_at: number;
   message_count: number;
@@ -44,14 +47,19 @@ export interface SyncIndexResult {
   aborted: boolean;
 }
 
+interface SharedSyncJob {
+  controller: AbortController;
+  promise: Promise<SyncIndexResult>;
+  progressListeners: Set<(progress: SyncProgress) => void>;
+  activeWaiters: number;
+}
+
+const inFlightSyncs = new Map<string, SharedSyncJob>();
+
 function yieldEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-/**
- * Reads up to the last `TAIL_SAMPLE_BYTES` bytes ending at `endOffset` to
- * verify that an existing prefix has not been overwritten in place.
- */
 async function readTailFingerprint(
   filePath: string,
   endOffset: number,
@@ -69,31 +77,17 @@ async function readTailFingerprint(
   }
 }
 
-/**
- * Incrementally synchronizes the SQLite session index with `.jsonl` files in
- * `scope.sessionDir`.
- *
- * - Unchanged files (same inode, size, and mtime within 1 ms) are skipped in <1 ms.
- * - Appended active session files (verified by inode + tail fingerprint) are
- *   read strictly from `indexed_offset` onward and new messages are inserted
- *   without touching prior rows.
- * - Truncated, replaced, or in-place overwritten files are cleanly rebuilt via
- *   B-Tree indexed rowid deletes.
- * - Deleted files are purged via B-Tree indexed rowid deletes.
- * - Yields between files and honors `AbortSignal` so neither the UI nor agent
- *   event loop is blocked.
- */
-export async function syncIndex(
+async function runSyncIndexInternal(
   scope: SessionScope,
-  options: SyncIndexOptions = {},
+  signal: AbortSignal,
+  emitProgress: (progress: SyncProgress) => void,
 ): Promise<SyncIndexResult> {
-  const signal = options.signal;
-  if (signal?.aborted) {
+  if (signal.aborted) {
     return { db: undefined, scanned: 0, updated: 0, deleted: 0, aborted: true };
   }
 
   const files = await listSessionFiles(scope.sessionDir);
-  if (signal?.aborted) {
+  if (signal.aborted) {
     return { db: undefined, scanned: 0, updated: 0, deleted: 0, aborted: true };
   }
 
@@ -110,7 +104,8 @@ export async function syncIndex(
 
   const existingRows = db
     .prepare(
-      `SELECT path, id, cwd, name, title, created_at, modified_at, message_count,
+      `SELECT path, id, cwd, name, title, parent_session, summary,
+              created_at, modified_at, message_count,
               file_size, file_ino, mtime_ms, indexed_offset, tail_fingerprint, next_seq
        FROM sessions`,
     )
@@ -180,15 +175,17 @@ export async function syncIndex(
 
   const upsertSessionStmt = db.prepare(`
     INSERT INTO sessions (
-      path, id, cwd, name, title, created_at, modified_at,
-      message_count, file_size, file_ino, mtime_ms,
-      indexed_offset, tail_fingerprint, next_seq
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      path, id, cwd, name, title, parent_session, summary,
+      created_at, modified_at, message_count,
+      file_size, file_ino, mtime_ms, indexed_offset, tail_fingerprint, next_seq
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(path) DO UPDATE SET
       id = excluded.id,
       cwd = excluded.cwd,
       name = excluded.name,
       title = excluded.title,
+      parent_session = excluded.parent_session,
+      summary = excluded.summary,
       created_at = excluded.created_at,
       modified_at = excluded.modified_at,
       message_count = excluded.message_count,
@@ -206,8 +203,11 @@ export async function syncIndex(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
-  const insertFtsStmt = db.prepare(`
-    INSERT INTO messages_fts (rowid, tokens) VALUES (?, ?)
+  const insertConvFtsStmt = db.prepare(`
+    INSERT INTO conversation_fts (rowid, tokens) VALUES (?, ?)
+  `);
+  const insertToolsFtsStmt = db.prepare(`
+    INSERT INTO tools_fts (rowid, tokens) VALUES (?, ?)
   `);
 
   let processed = 0;
@@ -215,7 +215,7 @@ export async function syncIndex(
   const total = toProcess.length;
 
   for (const job of toProcess) {
-    if (signal?.aborted) {
+    if (signal.aborted) {
       return {
         db,
         scanned: processed,
@@ -260,6 +260,8 @@ export async function syncIndex(
         cwd: existing.cwd,
         name: existing.name ?? undefined,
         title: existing.title === "(no messages)" ? undefined : existing.title,
+        parentSession: existing.parent_session ?? undefined,
+        summary: existing.summary ?? undefined,
         createdAt: existing.created_at,
         lastActivity: existing.modified_at,
         conversationCount: existing.message_count,
@@ -277,11 +279,11 @@ export async function syncIndex(
       });
     } catch {
       processed++;
-      options.onProgress?.({ processed, total, changed: updated });
+      emitProgress({ processed, total, changed: updated });
       continue;
     }
 
-    if (parsed.aborted || signal?.aborted) {
+    if (parsed.aborted || signal.aborted) {
       return {
         db,
         scanned: processed,
@@ -303,7 +305,7 @@ export async function syncIndex(
         }
       }
       processed++;
-      options.onProgress?.({ processed, total, changed: updated });
+      emitProgress({ processed, total, changed: updated });
       await yieldEventLoop();
       continue;
     }
@@ -331,6 +333,8 @@ export async function syncIndex(
         parsed.state.cwd,
         parsed.state.name ?? null,
         title,
+        parsed.state.parentSession ?? null,
+        parsed.state.summary ?? null,
         createdAt,
         modifiedAt,
         parsed.state.conversationCount,
@@ -356,7 +360,11 @@ export async function syncIndex(
         const rowid = Number(res.lastInsertRowid);
         const tokens = encodeTokensForFts(msg.text);
         if (tokens !== "") {
-          insertFtsStmt.run(rowid, tokens);
+          if (isToolRole(msg.role)) {
+            insertToolsFtsStmt.run(rowid, tokens);
+          } else {
+            insertConvFtsStmt.run(rowid, tokens);
+          }
         }
       }
 
@@ -368,7 +376,7 @@ export async function syncIndex(
     }
 
     processed++;
-    options.onProgress?.({ processed, total, changed: updated });
+    emitProgress({ processed, total, changed: updated });
     await yieldEventLoop();
   }
 
@@ -379,4 +387,113 @@ export async function syncIndex(
     deleted: deletedCount,
     aborted: false,
   };
+}
+
+/**
+ * Incrementally synchronizes the SQLite session index with `.jsonl` files in
+ * `scope.sessionDir`.
+ *
+ * Uses per-directory single-flight deduplication so parallel tool calls share
+ * a single scan/write pass instead of competing for SQLite write locks.
+ * Canceling one caller's `AbortSignal` detaches only that caller; the shared
+ * sync aborts only when every active waiter has canceled.
+ */
+export function syncIndex(
+  scope: SessionScope,
+  options: SyncIndexOptions = {},
+): Promise<SyncIndexResult> {
+  const callerSignal = options.signal;
+  if (callerSignal?.aborted) {
+    return Promise.resolve({
+      db: undefined,
+      scanned: 0,
+      updated: 0,
+      deleted: 0,
+      aborted: true,
+    });
+  }
+
+  const key = resolve(scope.sessionDir);
+  let job = inFlightSyncs.get(key);
+
+  if (!job) {
+    const controller = new AbortController();
+    const progressListeners = new Set<(progress: SyncProgress) => void>();
+    const emitProgress = (progress: SyncProgress) => {
+      for (const listener of progressListeners) {
+        listener(progress);
+      }
+    };
+
+    const sharedPromise = runSyncIndexInternal(
+      scope,
+      controller.signal,
+      emitProgress,
+    ).finally(() => {
+      if (inFlightSyncs.get(key) === job) {
+        inFlightSyncs.delete(key);
+      }
+    });
+
+    job = {
+      controller,
+      promise: sharedPromise,
+      progressListeners,
+      activeWaiters: 0,
+    };
+    inFlightSyncs.set(key, job);
+  }
+
+  const activeJob = job;
+  activeJob.activeWaiters++;
+  if (options.onProgress) {
+    activeJob.progressListeners.add(options.onProgress);
+  }
+
+  return new Promise<SyncIndexResult>((resolvePromise, rejectPromise) => {
+    let settled = false;
+
+    const cleanup = () => {
+      if (options.onProgress) {
+        activeJob.progressListeners.delete(options.onProgress);
+      }
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    };
+
+    const onCallerAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      activeJob.activeWaiters--;
+      if (activeJob.activeWaiters <= 0) {
+        activeJob.controller.abort();
+      }
+      resolvePromise({
+        db: undefined,
+        scanned: 0,
+        updated: 0,
+        deleted: 0,
+        aborted: true,
+      });
+    };
+
+    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+
+    activeJob.promise.then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        activeJob.activeWaiters--;
+        resolvePromise(result);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        activeJob.activeWaiters--;
+        rejectPromise(error);
+      },
+    );
+  });
 }

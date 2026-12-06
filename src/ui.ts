@@ -421,7 +421,9 @@ export class SessionSearchView implements Component, Focusable {
         ? "you"
         : match.message.role === "assistant"
           ? "pi"
-          : "tls";
+          : match.message.role === "summary"
+            ? "sum"
+            : "tls";
     const label = roleLabel.padStart(SNIPPET_LABEL_WIDTH);
     const line =
       `  ${theme.fg("dim", label)}  ` +

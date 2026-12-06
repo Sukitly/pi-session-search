@@ -1,5 +1,23 @@
 const HAN_RUN_OR_WORD_RE = /\p{Script=Han}+|[\p{L}\p{N}]+/gu;
 const HAN_CHAR_RE = /\p{Script=Han}/u;
+const CAMEL_LOWER_TO_UPPER_RE = /(\p{Ll}|\p{Nd})(\p{Lu})/gu;
+const CAMEL_ACRONYM_TO_WORD_RE = /(\p{Lu}+)(\p{Lu}\p{Ll})/gu;
+const NON_TOKEN_CHAR_RE = /[^\p{L}\p{N}\s]/u;
+
+/**
+ * Splits a CamelCase/PascalCase identifier into lowercase sub-words when
+ * internal case boundaries exist (e.g. "useEffect" -> ["use", "effect"],
+ * "HTMLParser" -> ["html", "parser"]). Returns an empty array when the word
+ * has no internal camel boundaries.
+ */
+export function splitCamelParts(word: string): string[] {
+  const split = word
+    .replace(CAMEL_LOWER_TO_UPPER_RE, "$1 $2")
+    .replace(CAMEL_ACRONYM_TO_WORD_RE, "$1 $2")
+    .split(" ");
+  if (split.length <= 1) return [];
+  return split.map((part) => part.toLowerCase()).filter((part) => part !== "");
+}
 
 /**
  * Produces an ordered, frequency-preserving token stream for SQLite FTS5
@@ -8,20 +26,20 @@ const HAN_CHAR_RE = /\p{Script=Han}/u;
  * - Repeated tokens are preserved so Okapi BM25 term frequency (TF) and
  *   document length normalization remain accurate.
  * - Order is preserved so multi-character CJK phrases match contiguously.
- * - A contiguous Han run `c0 c1 ... c_{n-1}` emits adjacent bi-grams plus the
+ * - Contiguous Han runs `c0 c1 ... c_{n-1}` emit adjacent bi-grams plus the
  *   final character (`c0c1, c1c2, ..., c_{n-2}c_{n-1}, c_{n-1}`):
  *     - Any single Han query `x` matches via prefix `"x"*` (100% recall).
  *     - Any 2+ Han query matches via contiguous phrase `"c0c1 c1c2 ..."`.
- * - Latin/numeric segments are lowercased into standalone alphanumeric tokens.
+ * - Latin/numeric segments emit the full lowercase token plus CamelCase
+ *   sub-tokens when internal case transitions are present.
  */
 export function tokenizeDocument(text: string): string[] {
-  const lower = text.toLowerCase();
   const tokens: string[] = [];
 
-  for (const match of lower.matchAll(HAN_RUN_OR_WORD_RE)) {
-    const segment = match[0];
-    if (HAN_CHAR_RE.test(segment)) {
-      const chars = Array.from(segment);
+  for (const match of text.matchAll(HAN_RUN_OR_WORD_RE)) {
+    const rawSegment = match[0];
+    if (HAN_CHAR_RE.test(rawSegment)) {
+      const chars = Array.from(rawSegment);
       if (chars.length === 1) {
         tokens.push(chars[0]!);
       } else {
@@ -31,7 +49,14 @@ export function tokenizeDocument(text: string): string[] {
         tokens.push(chars[chars.length - 1]!);
       }
     } else {
-      tokens.push(segment);
+      const lower = rawSegment.toLowerCase();
+      tokens.push(lower);
+      const camelParts = splitCamelParts(rawSegment);
+      for (const part of camelParts) {
+        if (part !== lower) {
+          tokens.push(part);
+        }
+      }
     }
   }
 
@@ -55,57 +80,26 @@ export interface BuiltFtsQuery {
   needsExactVerify: boolean;
 }
 
-const NON_TOKEN_CHAR_RE = /[^\p{L}\p{N}\s]/u;
-
 /**
- * Builds an FTS5 MATCH expression from a literal user query.
- *
- * - Splits by whitespace into terms joined with AND.
- * - Within each term, extracts Han runs and alphanumeric segments:
- *   - 1-char Han run: `"字"*`
- *   - 2-char Han run: `"网吧"`
- *   - 3+ char Han run: contiguous phrase `"数据 据库"` (requires adjacent bi-grams)
- *   - Alphanumeric segment: `"word"`, or `"word"*` when `prefixLastToken` is true
- *     and it is the final segment of the query (for as-you-type search in /rs).
+ * Builds an FTS5 MATCH clause for a single whitespace-free query term.
  */
-export function buildFtsQuery(
-  rawQuery: string,
-  options: { caseSensitive?: boolean; prefixLastToken?: boolean } = {},
-): BuiltFtsQuery {
-  const trimmed = rawQuery.trim();
-  if (trimmed === "") {
-    return { terms: [], needsExactVerify: false };
+export function buildSingleTermFtsClause(
+  term: string,
+  options: { prefixLastToken?: boolean } = {},
+): { matchClause?: string; segmentCount: number } {
+  const segments: Array<{ isHan: boolean; value: string }> = [];
+  const lower = term.toLowerCase();
+
+  for (const match of lower.matchAll(HAN_RUN_OR_WORD_RE)) {
+    const value = match[0];
+    segments.push({
+      isHan: HAN_CHAR_RE.test(value),
+      value,
+    });
   }
-
-  const terms = trimmed.split(/\s+/).filter((t) => t !== "");
-  const hasPunctuation = NON_TOKEN_CHAR_RE.test(trimmed);
-
-  interface SegmentItem {
-    isHan: boolean;
-    value: string;
-  }
-
-  const segments: SegmentItem[] = [];
-  let hasMultiSegmentTerm = false;
-  for (const term of terms) {
-    const lower = term.toLowerCase();
-    let countInTerm = 0;
-    for (const match of lower.matchAll(HAN_RUN_OR_WORD_RE)) {
-      const value = match[0];
-      segments.push({
-        isHan: HAN_CHAR_RE.test(value),
-        value,
-      });
-      countInTerm++;
-    }
-    if (countInTerm > 1) hasMultiSegmentTerm = true;
-  }
-
-  const needsExactVerify =
-    Boolean(options.caseSensitive) || hasPunctuation || hasMultiSegmentTerm;
 
   if (segments.length === 0) {
-    return { terms, needsExactVerify: true };
+    return { segmentCount: 0 };
   }
 
   const clauses: string[] = [];
@@ -124,7 +118,6 @@ export function buildFtsQuery(
         for (let j = 0; j < chars.length - 1; j++) {
           bigrams.push(`${chars[j]!}${chars[j + 1]!}`);
         }
-        // Contiguous FTS5 phrase guarantees adjacent bi-grams in exact order.
         clauses.push(quoteFtsAtom(bigrams.join(" ")));
       }
     } else if (options.prefixLastToken && isLast) {
@@ -136,6 +129,51 @@ export function buildFtsQuery(
 
   return {
     matchClause: clauses.join(" AND "),
+    segmentCount: segments.length,
+  };
+}
+
+/**
+ * Builds an FTS5 MATCH expression from a literal user query.
+ */
+export function buildFtsQuery(
+  rawQuery: string,
+  options: { caseSensitive?: boolean; prefixLastToken?: boolean } = {},
+): BuiltFtsQuery {
+  const trimmed = rawQuery.trim();
+  if (trimmed === "") {
+    return { terms: [], needsExactVerify: false };
+  }
+
+  const terms = trimmed.split(/\s+/).filter((t) => t !== "");
+  const hasPunctuation = NON_TOKEN_CHAR_RE.test(trimmed);
+
+  const termClauses: string[] = [];
+  let hasMultiSegmentTerm = false;
+
+  for (let i = 0; i < terms.length; i++) {
+    const term = terms[i]!;
+    const isLastTerm = i === terms.length - 1;
+    const built = buildSingleTermFtsClause(term, {
+      prefixLastToken: Boolean(options.prefixLastToken) && isLastTerm,
+    });
+    if (built.segmentCount > 1) {
+      hasMultiSegmentTerm = true;
+    }
+    if (built.matchClause) {
+      termClauses.push(built.matchClause);
+    }
+  }
+
+  const needsExactVerify =
+    Boolean(options.caseSensitive) || hasPunctuation || hasMultiSegmentTerm;
+
+  if (termClauses.length === 0) {
+    return { terms, needsExactVerify: true };
+  }
+
+  return {
+    matchClause: termClauses.join(" AND "),
     terms,
     needsExactVerify,
   };

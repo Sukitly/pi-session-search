@@ -15,6 +15,8 @@ import {
 import type { SessionScope } from "../src/types";
 import {
   assistantLine,
+  branchSummaryLine,
+  compactionLine,
   hasRipgrep,
   header,
   hiddenMentionLine,
@@ -453,6 +455,81 @@ describe("searchSessions and readSessionWindow", () => {
           ripgrepCommand: "pi-session-search-missing-rg",
         }),
       ).rejects.toBeInstanceOf(RipgrepUnavailableError);
+    },
+  );
+
+  it("supports CamelCase sub-word matching, cross-turn multi-word intersection, compaction summaries, and excludeSessionPath", async () => {
+    const crossPath = await dir.write(
+      "cross.jsonl",
+      sessionFile([
+        header("cross", "/project", "2026-06-01T00:00:00.000Z"),
+        userLine("Should I switch to Ghostty?", "2026-06-01T00:01:00.000Z"),
+        assistantLine(
+          "Yes, configure window-colorspace = display-p3 for warm colors.",
+          [],
+          "2026-06-01T00:02:00.000Z",
+        ),
+        compactionLine(
+          "## Goal\nMigrate terminal stack to Ghostty with wide gamut rendering.",
+          "2026-06-01T00:03:00.000Z",
+        ),
+        branchSummaryLine(
+          "Abandoned Alacritty latency profiling branch.",
+          "2026-06-01T00:04:00.000Z",
+        ),
+      ]),
+    );
+
+    const { db } = await syncIndex(scope);
+
+    // CamelCase sub-word match ("effect" matches "useEffect")
+    const camel = await searchSessions(db!, scope, {
+      query: parseQuery("effect"),
+    });
+    expect(camel.matches.map((m) => m.session.id)).toContain("recent");
+
+    // Cross-turn multi-word query ("Ghostty" in turn 1 + "display-p3" in turn 2)
+    const crossTurn = await searchSessions(db!, scope, {
+      query: parseQuery("Ghostty display-p3"),
+    });
+    expect(crossTurn.matches.map((m) => m.session.id)).toEqual(["cross"]);
+    expect(crossTurn.matches[0]!.matches).toHaveLength(2);
+
+    // Compaction & branch summaries are searchable by default and via role="summary"
+    const summaryHit = await searchSessions(db!, scope, {
+      query: parseQuery("Alacritty profiling"),
+      role: "summary",
+    });
+    expect(summaryHit.matches.map((m) => m.session.id)).toEqual(["cross"]);
+    expect(summaryHit.matches[0]!.matches[0]!.message.role).toBe("summary");
+
+    // excludeSessionPath omits the active session
+    const excluded = await searchSessions(db!, scope, {
+      query: parseQuery("Ghostty"),
+      excludeSessionPath: crossPath,
+    });
+    expect(excluded.matches).toHaveLength(0);
+  });
+
+  it.skipIf(!hasRipgrep())(
+    "preserves multiline ^ and $ anchors with accurate character offsets in re: mode",
+    async () => {
+      await dir.write(
+        "multiline.jsonl",
+        sessionFile([
+          header("multiline", "/project", "2026-07-01T00:00:00.000Z"),
+          userLine("第一行\nLineTwo\n第三行", "2026-07-01T00:00:01.000Z"),
+        ]),
+      );
+      const { db } = await syncIndex(scope);
+
+      const res = await searchSessions(db!, scope, {
+        query: parseQuery("re:^LineTwo$"),
+      });
+      expect(res.matches.map((m) => m.session.id)).toEqual(["multiline"]);
+      const dm = res.matches[0]!.matches[0]!;
+      const [start, end] = dm.ranges[0]!;
+      expect(dm.message.text.slice(start, end)).toBe("LineTwo");
     },
   );
 });

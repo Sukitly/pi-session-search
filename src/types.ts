@@ -1,6 +1,6 @@
 import { type Static, Type } from "typebox";
 
-export type ConversationRole = "user" | "assistant";
+export type ConversationRole = "user" | "assistant" | "summary";
 export type ToolRole = "tool_call" | "tool_result";
 export type MessageRole = ConversationRole | ToolRole;
 export type RoleFilter = "all" | MessageRole;
@@ -20,6 +20,10 @@ export interface SessionMeta {
   name?: string;
   /** First non-empty user message text (bounded), or "(no messages)". */
   title: string;
+  /** Parent session path from /fork or /clone header, if present. */
+  parentSession?: string;
+  /** Latest compaction summary text (L1 session-level scent), if present. */
+  summary?: string;
   /** Session creation timestamp in Unix ms. */
   createdAt: number;
   /** Last user/assistant activity timestamp in Unix ms (fallback: createdAt -> file mtime). */
@@ -70,6 +74,7 @@ export interface Snippet {
 export const MessageRoleSchema = Type.Union([
   Type.Literal("user"),
   Type.Literal("assistant"),
+  Type.Literal("summary"),
   Type.Literal("tool_call"),
   Type.Literal("tool_result"),
 ]);
@@ -78,6 +83,7 @@ export const RoleFilterSchema = Type.Union([
   Type.Literal("all"),
   Type.Literal("user"),
   Type.Literal("assistant"),
+  Type.Literal("summary"),
   Type.Literal("tool_call"),
   Type.Literal("tool_result"),
 ]);
@@ -130,6 +136,8 @@ export const SessionSummaryItemSchema = Type.Object({
   name: Type.Optional(Type.String()),
   title: Type.String(),
   path: Type.String(),
+  parentSession: Type.Optional(Type.String()),
+  summaryPreview: Type.Optional(Type.String()),
   createdAt: Type.String(),
   modifiedAt: Type.String(),
   messageCount: Type.Integer(),
@@ -149,7 +157,7 @@ export type SessionsListResult = Static<typeof SessionsListResultSchema>;
 export const SessionsSearchParamsSchema = Type.Object({
   query: Type.String({
     description:
-      "Search query: keywords/phrases (SQLite FTS5 BM25) or regex prefixed with 're:' (e.g. 're:D[0-9]+'). Smart case: uppercase letters enable case-sensitive matching.",
+      "Search query: keywords/phrases (SQLite FTS5 BM25) or regex prefixed with 're:' (e.g. 're:D[0-9]+'). Smart case: uppercase letters enable case-sensitive matching. Multi-word queries match single messages first, then fall back to cross-turn matches within the same session.",
     minLength: 1,
   }),
   sessionId: Type.Optional(
@@ -158,11 +166,18 @@ export const SessionsSearchParamsSchema = Type.Object({
         "Optional session ID or path substring to restrict the search to matching sessions.",
     }),
   ),
+  excludeCurrentSession: Type.Optional(
+    Type.Boolean({
+      description:
+        "Exclude the currently active session file from search results. Defaults to false.",
+      default: false,
+    }),
+  ),
   role: Type.Optional(RoleFilterSchema),
   includeTools: Type.Optional(
     Type.Boolean({
       description:
-        "Include tool_call and tool_result messages in search. Defaults to false (user and assistant only). Automatically enabled when role is 'tool_call' or 'tool_result'.",
+        "Include tool_call and tool_result messages in search. Defaults to false (user, assistant, and compaction/branch summaries only). Automatically enabled when role is 'tool_call' or 'tool_result'.",
       default: false,
     }),
   ),
@@ -236,6 +251,8 @@ export const SessionMatchItemSchema = Type.Object({
   name: Type.Optional(Type.String()),
   title: Type.String(),
   path: Type.String(),
+  parentSession: Type.Optional(Type.String()),
+  summaryPreview: Type.Optional(Type.String()),
   modifiedAt: Type.String(),
   messageCount: Type.Integer(),
   hitCount: Type.Integer(),
@@ -316,7 +333,7 @@ export const SessionsReadParamsSchema = Type.Object({
   branchOnly: Type.Optional(
     Type.Boolean({
       description:
-        "When true, follows parentId pointers from the latest message (or aroundEntryId) to exclude abandoned /tree branches. Defaults to false.",
+        "When true, follows parentId pointers along the active branch (or the branch containing aroundEntryId) to exclude abandoned /tree branches. Defaults to false.",
       default: false,
     }),
   ),
@@ -359,7 +376,7 @@ export type SessionsReadResult = Static<typeof SessionsReadResultSchema>;
 export const SessionsQueryParamsSchema = Type.Object({
   sql: Type.String({
     description:
-      "Read-only SQLite query (SELECT / WITH / EXPLAIN) against 'sessions' and 'messages' tables. Columns — sessions(path, id, cwd, name, title, created_at, modified_at, message_count); messages(rowid, session_path, session_id, seq, entry_id, parent_id, role, timestamp, content).",
+      "Read-only SQLite query (SELECT / WITH / EXPLAIN) against 'sessions' and 'messages' tables. Columns — sessions(path, id, cwd, name, title, parent_session, summary, created_at, modified_at, message_count); messages(rowid, session_path, session_id, seq, entry_id, parent_id, role, timestamp, content).",
     minLength: 1,
   }),
   limit: Type.Optional(

@@ -12,7 +12,11 @@ import {
 } from "../src/db";
 import { syncIndex } from "../src/indexer";
 import { listAllSessionMetas } from "../src/search";
-import { buildFtsQuery, tokenizeDocument } from "../src/tokenizer";
+import {
+  buildFtsQuery,
+  splitCamelParts,
+  tokenizeDocument,
+} from "../src/tokenizer";
 import type { SessionScope } from "../src/types";
 import {
   assistantLine,
@@ -21,13 +25,26 @@ import {
   sessionFile,
   sessionInfoLine,
   type TempDir,
+  toolCallOnlyLine,
+  toolResultLine,
   userLine,
 } from "./fixtures";
 
 describe("tokenizer", () => {
-  it("preserves term frequency and order instead of deduplicating", () => {
+  it("preserves term frequency and order and splits CamelCase sub-words", () => {
     const tokens = tokenizeDocument("BM25 bm25 search BM25");
     expect(tokens).toEqual(["bm25", "bm25", "search", "bm25"]);
+    expect(splitCamelParts("useEffect")).toEqual(["use", "effect"]);
+    expect(splitCamelParts("HTMLParser")).toEqual(["html", "parser"]);
+    expect(splitCamelParts("plain")).toEqual([]);
+    expect(tokenizeDocument("useEffect HTMLParser")).toEqual([
+      "useeffect",
+      "use",
+      "effect",
+      "htmlparser",
+      "html",
+      "parser",
+    ]);
   });
 
   it("emits contiguous CJK bi-grams plus trailing character for single-char recall", () => {
@@ -237,5 +254,42 @@ describe("db and indexer", () => {
     expect(unscoped.truncated).toBe(true);
 
     closeSessionDatabase(temp.path);
+  });
+
+  it("isolates conversation_fts from tools_fts and deduplicates concurrent syncIndex calls", async () => {
+    await temp.write(
+      "split.jsonl",
+      sessionFile([
+        header("split", temp.path),
+        userLine("hello conversation"),
+        toolCallOnlyLine("ls tool_only_token"),
+        toolResultLine("output tool_only_token"),
+      ]),
+    );
+
+    const abortOne = new AbortController();
+    const [r1, r2, r3] = await Promise.all([
+      syncIndex(scope),
+      syncIndex(scope),
+      syncIndex(scope, { signal: abortOne.signal }),
+    ]);
+
+    // All concurrent callers receive the shared synced db without lock errors.
+    expect(r1.db).toBeDefined();
+    expect(r2.db).toBe(r1.db);
+    expect(r3.db).toBe(r1.db);
+    expect(r1.updated).toBe(1);
+    expect(r2.updated).toBe(1);
+
+    const convRows = r1
+      .db!.prepare(
+        "SELECT rowid FROM conversation_fts WHERE tokens MATCH '\"tool\"'",
+      )
+      .all();
+    const toolRows = r1
+      .db!.prepare("SELECT rowid FROM tools_fts WHERE tokens MATCH '\"tool\"'")
+      .all();
+    expect(convRows).toHaveLength(0);
+    expect(toolRows).toHaveLength(2);
   });
 });

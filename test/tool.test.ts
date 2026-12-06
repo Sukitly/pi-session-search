@@ -14,6 +14,7 @@ import type {
 } from "../src/types";
 import {
   assistantLine,
+  compactionLine,
   hasRipgrep,
   header,
   makeTempDir,
@@ -27,21 +28,20 @@ import {
 describe("Pi 1.8.0 agent session tools", () => {
   let temp: TempDir;
   let mockCtx: ExtensionToolContext;
+  let session1Path: string;
 
   beforeEach(async () => {
     temp = await makeTempDir();
-    mockCtx = {
-      cwd: temp.path,
-      sessionManager: {
-        getSessionDir: () => temp.path,
-        getCwd: () => temp.path,
-      },
-    } as unknown as ExtensionToolContext;
 
-    await temp.write(
+    session1Path = await temp.write(
       "session-1.jsonl",
       sessionFile([
-        header("session-1", temp.path, "2026-05-01T00:00:00.000Z"),
+        header(
+          "session-1",
+          temp.path,
+          "2026-05-01T00:00:00.000Z",
+          "/sessions/parent-0.jsonl",
+        ),
         userLine(
           "Debugging SQLite FTS5 indexes in production",
           "2026-05-01T00:01:00.000Z",
@@ -77,8 +77,22 @@ describe("Pi 1.8.0 agent session tools", () => {
             parentId: "e4",
           },
         ),
+        compactionLine(
+          "## Goal\nDebug FTS5 production ranking and finalize prc_v2 migration.",
+          "2026-05-01T00:06:00.000Z",
+          { id: "e6", parentId: "e5" },
+        ),
       ]),
     );
+
+    mockCtx = {
+      cwd: temp.path,
+      sessionManager: {
+        getSessionDir: () => temp.path,
+        getCwd: () => temp.path,
+        getSessionFile: () => session1Path,
+      },
+    } as unknown as ExtensionToolContext;
 
     // Session belonging to another project in the same custom session dir
     await temp.write(
@@ -122,11 +136,17 @@ describe("Pi 1.8.0 agent session tools", () => {
     expect(data.totalSessions).toBe(1);
     expect(data.sessions[0]!.id).toBe("session-1");
     expect(data.sessions[0]!.messageCount).toBe(3);
+    expect(data.sessions[0]!.parentSession).toBe("/sessions/parent-0.jsonl");
+    expect(data.sessions[0]!.summaryPreview).toContain(
+      "Debug FTS5 production ranking",
+    );
 
     const text = res.content[0]!;
     expect(text.type).toBe("text");
     if (text.type === "text") {
       expect(text.text).toContain("session-1");
+      expect(text.text).toContain("Parent:");
+      expect(text.text).toContain("Summary:");
       expect(text.text).not.toContain("other-1");
     }
   });
@@ -197,10 +217,21 @@ describe("Pi 1.8.0 agent session tools", () => {
     const data = res.structuredContent as SessionsQueryResult;
     expect(data.rows).toEqual([
       { role: "assistant", cnt: 1 },
+      { role: "summary", cnt: 1 },
       { role: "tool_call", cnt: 1 },
       { role: "tool_result", cnt: 1 },
       { role: "user", cnt: 2 },
     ]);
+
+    const excluded = await sessionsSearchTool.execute(
+      "c4b",
+      { query: "SQLite FTS5", excludeCurrentSession: true },
+      undefined,
+      undefined,
+      mockCtx,
+    );
+    const excludedData = excluded.structuredContent as SessionsSearchResult;
+    expect(excludedData.totalSessions).toBe(0);
   });
 
   it.skipIf(!hasRipgrep())(

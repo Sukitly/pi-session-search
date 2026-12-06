@@ -14,6 +14,8 @@ import {
 } from "../src/sessions";
 import {
   assistantLine,
+  branchSummaryLine,
+  compactionLine,
   header,
   makeTempDir,
   modelChangeLine,
@@ -244,6 +246,63 @@ describe("parseSessionIncremental", () => {
     expect(toolMsg).toBeDefined();
     expect(toolMsg!.text.length).toBeLessThan(MAX_TOOL_TEXT_CHARS + 100);
     expect(toolMsg!.text).toContain("truncated");
+  });
+
+  it("extracts parentSession, compaction/branch summaries, and skips self-search tool echo", async () => {
+    const selfCall = JSON.stringify({
+      type: "message",
+      id: "sc1",
+      parentId: null,
+      timestamp: T0,
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "c_self",
+            name: "sessions_search",
+            arguments: { query: "echo_keyword" },
+          },
+        ],
+        timestamp: Date.parse(T0),
+      },
+    });
+    const file = await dir.write(
+      "l1.jsonl",
+      sessionFile([
+        header("l1", "/project", T0, "/sessions/parent-origin.jsonl"),
+        userLine("Original question", T0),
+        selfCall,
+        toolResultLine("Found echo_keyword in history", T0, {
+          toolName: "sessions_search",
+        }),
+        compactionLine("## Goal\n- Build Tandem local-first agent", T0, {
+          id: "cmp1",
+        }),
+        branchSummaryLine("Explored alternative SQLite layout", T0, {
+          id: "br1",
+        }),
+      ]),
+    );
+
+    const parsed = await parseSessionIncremental({
+      filePath: file,
+      startOffset: 0,
+      nextSeq: 1,
+    });
+
+    expect(parsed.state.parentSession).toBe("/sessions/parent-origin.jsonl");
+    expect(parsed.state.summary).toContain("Build Tandem local-first agent");
+    expect(parsed.messages.map((m) => m.role)).toEqual([
+      "user",
+      "summary",
+      "summary",
+    ]);
+    expect(parsed.messages[1]!.text).toContain("[compaction summary]");
+    expect(parsed.messages[2]!.text).toContain("[branch summary]");
+    expect(parsed.messages.some((m) => m.text.includes("echo_keyword"))).toBe(
+      false,
+    );
   });
 
   it("extracts full parentId map across non-message entries", async () => {
