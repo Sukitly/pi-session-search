@@ -1,25 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AbortError, RipgrepError } from "../src/ripgrep";
+import { syncIndex } from "../src/indexer";
+import { RipgrepError, RipgrepUnavailableError } from "../src/ripgrep";
 import {
-  buildLinePattern,
   buildSnippet,
   byteRangesToCharRanges,
-  documentFromLine,
-  jsonEscapeText,
-  LINE_SCAN_CAP,
+  listSessionsFromDb,
   literalHits,
   MAX_RANGES_PER_DOCUMENT,
+  matchMessageLiteral,
   parseQuery,
+  readSessionWindow,
   searchSessions,
 } from "../src/search";
-import { listSessions } from "../src/sessions";
-import type { SessionMeta, SessionScope } from "../src/types";
+import type { SessionScope } from "../src/types";
 import {
   assistantLine,
+  branchSummaryLine,
+  compactionLine,
   hasRipgrep,
   header,
   hiddenMentionLine,
   makeTempDir,
+  modelChangeLine,
   sessionFile,
   T0,
   type TempDir,
@@ -36,88 +38,49 @@ describe("parseQuery", () => {
     expect(parseQuery("re:   ")).toEqual({ kind: "empty" });
   });
 
-  it("makes a literal query case-sensitive only when it has uppercase", () => {
+  it("uses smart case for literals and regexes while ignoring escapes", () => {
     expect(parseQuery(" foo bar ")).toEqual({
       kind: "literal",
       needle: "foo bar",
       caseSensitive: false,
     });
     expect(parseQuery("Foo")).toMatchObject({ caseSensitive: true });
-    expect(parseQuery("数据库")).toMatchObject({ caseSensitive: false });
-  });
-
-  it("applies the same rule to regexes, ignoring escapes", () => {
-    expect(parseQuery("re:a+b")).toEqual({
-      kind: "regex",
-      source: "a+b",
-      caseSensitive: false,
-    });
     expect(parseQuery("re:\\S+")).toMatchObject({ caseSensitive: false });
-    expect(parseQuery("re:\\d{2}")).toMatchObject({ caseSensitive: false });
     expect(parseQuery("re:Foo")).toMatchObject({ caseSensitive: true });
   });
 });
 
-describe("buildLinePattern", () => {
-  it("anchors a literal inside the message's own text", () => {
-    expect(jsonEscapeText('say "hi"\\n')).toBe('say \\"hi\\"\\\\n');
-    const pattern = buildLinePattern({
-      kind: "literal",
-      needle: 'a.b "c"',
-      caseSensitive: false,
-    });
-    expect(pattern).toContain('"content":');
-    expect(pattern).toContain('{"type":"text","text":"');
-    expect(pattern).toContain('a\\.b \\\\\\"c\\\\\\"');
-  });
-
-  it("lets a regex match anywhere on a message line", () => {
-    const pattern = buildLinePattern({
-      kind: "regex",
-      source: "a|b",
-      caseSensitive: false,
-    });
-    expect(pattern.endsWith("(?:a|b)")).toBe(true);
-    expect(pattern).not.toContain('{"type":"text","text":"');
-  });
-});
-
-describe("documentFromLine", () => {
-  it("extracts text blocks and ignores other roles and blocks", () => {
-    expect(documentFromLine(userLine("hi"))).toMatchObject({
-      role: "user",
-      text: "hi",
-    });
-    expect(
-      documentFromLine(
-        assistantLine("visible", [
-          { type: "thinking", thinking: "hidden" },
-          { type: "toolCall", id: "c", name: "read", arguments: {} },
-        ]),
-      )?.text,
-    ).toBe("visible");
-    expect(documentFromLine(toolResultLine("x"))).toBeUndefined();
-    expect(documentFromLine(toolCallOnlyLine("x"))).toBeUndefined();
-    expect(documentFromLine("{broken")).toBeUndefined();
-  });
-});
-
-describe("literalHits", () => {
-  it("counts every occurrence but keeps only maxRanges positions", () => {
+describe("literalHits and matchMessageLiteral", () => {
+  it("counts all occurrences while keeping bounded ranges", () => {
     const hits = literalHits("x ".repeat(50), "x", false, 20);
     expect(hits.total).toBe(50);
     expect(hits.ranges).toHaveLength(20);
   });
 
-  it("folds case the way ripgrep does", () => {
-    // U+212A KELVIN SIGN folds to "k" only with the Unicode flag.
+  it("does not let a frequent first term starve later terms", () => {
+    const text = `${"foo ".repeat(40)}middle target`;
+    const hits = matchMessageLiteral(
+      text,
+      "foo target",
+      ["foo", "target"],
+      false,
+      20,
+    );
+    expect(hits.total).toBe(41);
+    const hasTarget = hits.ranges.some(
+      ([s, e]) => text.slice(s, e) === "target",
+    );
+    expect(hasTarget).toBe(true);
+  });
+
+  it("folds Unicode case consistently", () => {
     const hits = literalHits("temperature 100\u212A", "k", false, 20);
     expect(hits.total).toBe(1);
   });
 });
 
-describe("byteRangesToCharRanges", () => {
-  it("maps UTF-8 byte offsets to string indices", () => {
+describe("byteRangesToCharRanges and buildSnippet", () => {
+  it("maps UTF-8 byte offsets to JS character indices", () => {
     const text = "héllo 数据库 x";
     const bytes = Buffer.from(text, "utf8");
     const start = bytes.indexOf(Buffer.from("数据库"));
@@ -132,10 +95,8 @@ describe("byteRangesToCharRanges", () => {
       [0, 1],
     ]);
   });
-});
 
-describe("buildSnippet", () => {
-  it("returns single-line context with clipping flags", () => {
+  it("flattens whitespace and reports clipping flags", () => {
     const text = "line one\n\n  line two has the   match here\nline three";
     const start = text.indexOf("match");
     expect(buildSnippet(text, [start, start + 5], 12, 6)).toEqual({
@@ -148,249 +109,449 @@ describe("buildSnippet", () => {
   });
 });
 
-describe.skipIf(!hasRipgrep())("searchSessions", () => {
+describe("searchSessions and readSessionWindow", () => {
   let dir: TempDir;
   let scope: SessionScope;
-  let sessions: SessionMeta[];
 
   beforeEach(async () => {
     dir = await makeTempDir();
     scope = { cwd: "/project", sessionDir: dir.path, filterByCwd: false };
+
     await dir.write(
       "recent.jsonl",
       sessionFile([
-        header("recent", "/project"),
+        header("recent", "/project", "2026-05-01T00:00:00.000Z"),
         userLine(
           'please fix the useEffect loop in "app.tsx"',
           "2026-05-01T00:00:00.000Z",
+          { id: "r1", parentId: null },
         ),
         assistantLine(
-          "The useEffect dependency array is wrong. USEEFFECT!",
+          "The useEffect dependency array is wrong. USEEFFECT! Check a.b and ===",
           [{ type: "thinking", thinking: "useEffect thinking only" }],
           "2026-05-01T00:00:01.000Z",
+          { id: "r2", parentId: "r1" },
         ),
-        toolCallOnlyLine("grep useEffect src", "2026-05-01T00:00:02.000Z"),
-        toolResultLine("useEffect appears in tool output"),
-        userLine("数据库 迁移 how", "2026-05-01T00:00:03.000Z"),
+        toolCallOnlyLine("grep prc_v2 src/db.ts", "2026-05-01T00:00:02.000Z", {
+          id: "r3",
+          parentId: "r2",
+        }),
+        toolResultLine(
+          "items_g2 column prc_v2 error",
+          "2026-05-01T00:00:03.000Z",
+          {
+            id: "r4",
+            parentId: "r3",
+          },
+        ),
+        userLine("数据库 迁移方案", "2026-05-01T00:00:04.000Z", {
+          id: "r5",
+          parentId: "r4",
+        }),
+        hiddenMentionLine("secret_hidden_token", "2026-05-01T00:00:05.000Z"),
       ]),
     );
+
     await dir.write(
       "old.jsonl",
       sessionFile([
-        header("old", "/project"),
-        userLine("nothing relevant\nline two mentions useeffect", T0),
-        assistantLine("a.b literal and axb", [], T0),
+        header("old", "/project", T0),
+        userLine("我在家上网吧, 没有数据库仓库, 只有数据仓库和 axb", T0, {
+          id: "o1",
+          parentId: null,
+        }),
+        assistantLine("line two mentions useeffect once", [], T0, {
+          id: "o2",
+          parentId: "o1",
+        }),
       ]),
     );
-    sessions = await listSessions(scope);
   });
 
   afterEach(async () => {
     await dir.cleanup();
   });
 
-  it("finds literal matches in user and assistant text only", async () => {
-    const { matches, truncated } = await searchSessions(
-      { kind: "literal", needle: "useeffect", caseSensitive: false },
-      { sessions },
-    );
-    expect(truncated).toBe(0);
-    expect(matches.map((r) => r.session.id)).toEqual(["recent", "old"]);
-    const recent = matches[0];
-    expect(recent?.hitCount).toBe(3);
-    expect(
-      recent?.matches.map((m) => [m.document.role, m.ranges.length]),
-    ).toEqual([
-      ["user", 1],
-      ["assistant", 2],
-    ]);
-    const joined = recent?.matches.map((m) => m.document.text).join("\n");
-    expect(joined).not.toContain("thinking only");
-    expect(joined).not.toContain("tool output");
-    expect(matches[1]?.matches[0]?.ranges).toEqual([[35, 44]]);
-  });
+  it("enforces smart case sensitivity, punctuation literals, CJK phrases, and as-you-type prefix matching", async () => {
+    const { db } = await syncIndex(scope);
+    expect(db).toBeDefined();
 
-  it("honours the caseSensitive flag", async () => {
-    const { matches } = await searchSessions(
-      { kind: "literal", needle: "USEEFFECT", caseSensitive: true },
-      { sessions },
-    );
-    expect(matches).toHaveLength(1);
-    expect(matches[0]?.hitCount).toBe(1);
-  });
-
-  it("treats literal needles literally, including quotes", async () => {
-    const dot = await searchSessions(
-      { kind: "literal", needle: "a.b", caseSensitive: false },
-      { sessions },
-    );
-    expect(dot.matches).toHaveLength(1);
-    expect(dot.matches[0]?.hitCount).toBe(1);
-    const quoted = await searchSessions(
-      { kind: "literal", needle: '"app.tsx"', caseSensitive: false },
-      { sessions },
-    );
-    expect(quoted.matches).toHaveLength(1);
-    expect(quoted.matches[0]?.matches[0]?.ranges).toEqual([[33, 42]]);
-  });
-
-  it("returns character ranges for CJK text", async () => {
-    const { matches } = await searchSessions(
-      { kind: "literal", needle: "迁移", caseSensitive: false },
-      { sessions },
-    );
-    expect(matches[0]?.matches[0]?.ranges).toEqual([[4, 6]]);
-  });
-
-  it("supports regex mode and reports invalid patterns", async () => {
-    const { matches } = await searchSessions(
-      { kind: "regex", source: "use(effect|state)", caseSensitive: false },
-      { sessions },
-    );
-    expect(matches.map((r) => r.session.id)).toEqual(["recent", "old"]);
-    await expect(
-      searchSessions(
-        { kind: "regex", source: "(unclosed", caseSensitive: false },
-        { sessions },
-      ),
-    ).rejects.toBeInstanceOf(RipgrepError);
-  });
-
-  it("returns nothing for empty queries or no matches", async () => {
-    expect(await searchSessions({ kind: "empty" }, { sessions })).toEqual({
-      matches: [],
-      truncated: 0,
+    // Case-insensitive literal
+    const insensitive = await searchSessions(db!, scope, {
+      query: parseQuery("useeffect"),
     });
+    expect(insensitive.matches.map((m) => m.session.id)).toEqual([
+      "recent",
+      "old",
+    ]);
+    expect(insensitive.matches[0]!.hitCount).toBe(3);
+
+    // Smart case-sensitive literal
+    const sensitive = await searchSessions(db!, scope, {
+      query: parseQuery("USEEFFECT"),
+    });
+    expect(sensitive.matches).toHaveLength(1);
+    expect(sensitive.matches[0]!.session.id).toBe("recent");
+    expect(sensitive.matches[0]!.hitCount).toBe(1);
+
+    // Exact punctuation literals
+    const dotMatch = await searchSessions(db!, scope, {
+      query: parseQuery("a.b"),
+    });
+    expect(dotMatch.matches.map((m) => m.session.id)).toEqual(["recent"]);
+
+    const quoteMatch = await searchSessions(db!, scope, {
+      query: parseQuery('"app.tsx"'),
+    });
+    expect(quoteMatch.matches).toHaveLength(1);
+    expect(quoteMatch.matches[0]!.matches[0]!.ranges).toEqual([[33, 42]]);
+
+    // Pure punctuation query
+    const eqMatch = await searchSessions(db!, scope, {
+      query: parseQuery("==="),
+    });
+    expect(eqMatch.matches.map((m) => m.session.id)).toEqual(["recent"]);
+
+    // Contiguous 3-char CJK phrase matches "数据库" in recent and "数据库仓库" in old,
+    // while "数据仓库" alone does not false-match "数据库".
+    const cnPhrase = await searchSessions(db!, scope, {
+      query: parseQuery("迁移方案"),
+    });
+    expect(cnPhrase.matches.map((m) => m.session.id)).toEqual(["recent"]);
+
+    // Single CJK char recall (trailing char "吧" and leading char "网")
+    const singleChar = await searchSessions(db!, scope, {
+      query: parseQuery("吧"),
+    });
+    expect(singleChar.matches.map((m) => m.session.id)).toEqual(["old"]);
+
+    // Multi-word CJK AND query matches separated terms without noisy OR fallback
+    const multiCn = await searchSessions(db!, scope, {
+      query: parseQuery("我在 网吧"),
+    });
+    expect(multiCn.matches.map((m) => m.session.id)).toEqual(["old"]);
+
+    // As-you-type trailing prefix matching (for /rs)
+    const prefix = await searchSessions(db!, scope, {
+      query: parseQuery("useeff"),
+      prefixLastToken: true,
+    });
+    expect(prefix.matches.map((m) => m.session.id)).toEqual(["recent", "old"]);
+  });
+
+  it("excludes tool trajectories by default and includes them when includeTools is true", async () => {
+    const { db } = await syncIndex(scope);
+
+    const defaultRes = await searchSessions(db!, scope, {
+      query: parseQuery("prc_v2"),
+    });
+    expect(defaultRes.matches).toHaveLength(0);
+
+    const withTools = await searchSessions(db!, scope, {
+      query: parseQuery("prc_v2"),
+      includeTools: true,
+    });
+    expect(withTools.matches).toHaveLength(1);
     expect(
-      (
-        await searchSessions(
-          { kind: "literal", needle: "zzzz", caseSensitive: false },
-          { sessions },
-        )
-      ).matches,
-    ).toEqual([]);
+      withTools.matches[0]!.matches.map((m) => m.message.role).sort(),
+    ).toEqual(["tool_call", "tool_result"]);
+
+    const toolResultOnly = await searchSessions(db!, scope, {
+      query: parseQuery("prc_v2"),
+      role: "tool_result",
+    });
+    expect(toolResultOnly.matches[0]!.matches).toHaveLength(1);
+    expect(toolResultOnly.matches[0]!.matches[0]!.message.role).toBe(
+      "tool_result",
+    );
   });
 
-  it("can be aborted", async () => {
-    const controller = new AbortController();
-    const pending = searchSessions(
-      { kind: "literal", needle: "use", caseSensitive: false },
-      { sessions, signal: controller.signal },
+  it("ranks sessions accurately using true BM25 term frequency and reports real truncation", async () => {
+    await dir.write(
+      "tf-high.jsonl",
+      sessionFile([
+        header("tf-high", "/project", T0),
+        userLine(`${"alpha ".repeat(15)}context words here`, T0),
+      ]),
     );
-    controller.abort();
-    await expect(pending).rejects.toBeInstanceOf(AbortError);
+    await dir.write(
+      "tf-low.jsonl",
+      sessionFile([
+        header("tf-low", "/project", "2026-06-01T00:00:00.000Z"),
+        userLine(
+          "alpha context words here plus extra filler words here",
+          "2026-06-01T00:00:00.000Z",
+        ),
+      ]),
+    );
+
+    const { db } = await syncIndex(scope);
+    const res = await searchSessions(db!, scope, {
+      query: parseQuery("alpha"),
+      limit: 1,
+    });
+    expect(res.matches).toHaveLength(1);
+    expect(res.matches[0]!.session.id).toBe("tf-high");
+    expect(res.truncated).toBe(true);
+    expect(res.truncatedSessions).toBe(1);
   });
 
-  it("reports ripgrep failures through the given command", async () => {
-    await expect(
-      searchSessions(
-        { kind: "literal", needle: "use", caseSensitive: false },
-        { sessions, ripgrepCommand: "pi-session-search-missing-rg" },
-      ),
-    ).rejects.toMatchObject({ name: "RipgrepUnavailableError" });
-  });
-});
+  it("supports date range filters on listSessionsFromDb and searchSessions", async () => {
+    const { db } = await syncIndex(scope);
 
-describe.skipIf(!hasRipgrep())("searchSessions scan window", () => {
-  let dir: TempDir;
-  let scope: SessionScope;
+    const listed = listSessionsFromDb(db!, scope, {
+      since: "2026-05-01",
+      until: "2026-05-01",
+    });
+    expect(listed.sessions.map((s) => s.id)).toEqual(["recent"]);
 
-  beforeEach(async () => {
-    dir = await makeTempDir();
-    scope = { cwd: "/project", sessionDir: dir.path, filterByCwd: false };
+    const searched = await searchSessions(db!, scope, {
+      query: parseQuery("useeffect"),
+      since: "2026-04-01",
+    });
+    expect(searched.matches.map((m) => m.session.id)).toEqual(["recent"]);
   });
 
-  afterEach(async () => {
-    await dir.cleanup();
-  });
-
-  async function sessionsIn(lines: string[]): Promise<SessionMeta[]> {
-    await dir.write("a.jsonl", sessionFile(lines));
-    return listSessions(scope);
-  }
-
-  it("keeps a real match behind many hidden mentions", async () => {
-    const noise = Array.from({ length: LINE_SCAN_CAP + 50 }, () =>
-      hiddenMentionLine("src/ui.ts"),
+  it("preserves untruncated hitCount when a single message has > MAX_RANGES_PER_DOCUMENT hits", async () => {
+    await dir.write(
+      "many.jsonl",
+      sessionFile([
+        header("many", "/project"),
+        userLine(`${"hit ".repeat(50)}done`),
+      ]),
     );
-    const sessions = await sessionsIn([
-      header("a", "/project"),
-      ...noise,
-      userLine("please look at src/ui.ts again"),
-    ]);
-    const { matches, truncated } = await searchSessions(
-      { kind: "literal", needle: "src/ui.ts", caseSensitive: false },
-      { sessions },
-    );
-    expect(truncated).toBe(0);
-    expect(matches).toHaveLength(1);
-    expect(matches[0]?.matches).toHaveLength(1);
-    expect(matches[0]?.capped).toBe(false);
-  });
-
-  it("marks a session whose scan window filled up", async () => {
-    const hits = Array.from({ length: LINE_SCAN_CAP + 5 }, (_, i) =>
-      userLine(`needle number ${i}`),
-    );
-    const sessions = await sessionsIn([header("a", "/project"), ...hits]);
-    const { matches, truncated } = await searchSessions(
-      { kind: "literal", needle: "needle", caseSensitive: false },
-      { sessions },
-    );
-    expect(truncated).toBe(1);
-    expect(matches[0]?.capped).toBe(true);
-    expect(matches[0]?.matches).toHaveLength(LINE_SCAN_CAP);
-  });
-
-  it("does not mark a session that fits exactly", async () => {
-    const hits = Array.from({ length: LINE_SCAN_CAP }, (_, i) =>
-      userLine(`needle number ${i}`),
-    );
-    const sessions = await sessionsIn([header("a", "/project"), ...hits]);
-    const { matches, truncated } = await searchSessions(
-      { kind: "literal", needle: "needle", caseSensitive: false },
-      { sessions },
-    );
-    expect(truncated).toBe(0);
-    expect(matches[0]?.capped).toBe(false);
-    expect(matches[0]?.matches).toHaveLength(LINE_SCAN_CAP);
-  });
-
-  it("counts every occurrence while storing bounded ranges", async () => {
-    const sessions = await sessionsIn([
-      header("a", "/project"),
-      userLine(`${"hit ".repeat(50)}done`),
-    ]);
-    const { matches } = await searchSessions(
-      { kind: "literal", needle: "hit", caseSensitive: false },
-      { sessions },
-    );
-    expect(matches[0]?.hitCount).toBe(50);
-    expect(matches[0]?.matches[0]?.ranges).toHaveLength(
+    const { db } = await syncIndex(scope);
+    const res = await searchSessions(db!, scope, { query: parseQuery("hit") });
+    expect(res.matches[0]!.hitCount).toBe(50);
+    expect(res.matches[0]!.matches[0]!.hitCount).toBe(50);
+    expect(res.matches[0]!.matches[0]!.ranges).toHaveLength(
       MAX_RANGES_PER_DOCUMENT,
     );
   });
 
-  it("finds messages left on abandoned branches", async () => {
-    const sessions = await sessionsIn([
-      header("a", "/project"),
-      userLine("kept branch text"),
-      JSON.stringify({
-        type: "message",
-        id: "deadbeef",
-        parentId: null,
-        timestamp: T0,
-        message: {
-          role: "user",
-          content: "abandoned branch text",
-          timestamp: Date.parse(T0),
-        },
-      }),
-    ]);
-    const { matches } = await searchSessions(
-      { kind: "literal", needle: "abandoned", caseSensitive: false },
-      { sessions },
+  it("reads verbatim windows by seq, aroundEntryId, and branchOnly across non-message nodes", async () => {
+    await dir.write(
+      "branched.jsonl",
+      sessionFile([
+        header("branched", "/project", T0),
+        userLine("Root prompt", "2026-05-01T00:00:00.000Z", {
+          id: "b1",
+          parentId: null,
+        }),
+        assistantLine(
+          "Abandoned branch answer",
+          [],
+          "2026-05-01T00:01:00.000Z",
+          {
+            id: "b_abandoned",
+            parentId: "b1",
+          },
+        ),
+        modelChangeLine("2026-05-01T00:02:00.000Z", {
+          id: "mc1",
+          parentId: "b1",
+        }),
+        assistantLine("Active branch answer", [], "2026-05-01T00:03:00.000Z", {
+          id: "b2",
+          parentId: "mc1",
+        }),
+        userLine("Follow-up on active branch", "2026-05-01T00:04:00.000Z", {
+          id: "b3",
+          parentId: "b2",
+        }),
+      ]),
     );
-    expect(matches).toHaveLength(1);
+
+    const { db } = await syncIndex(scope);
+
+    // Full seq range includes abandoned branch
+    const allMsgs = await readSessionWindow(db!, scope, {
+      sessionId: "branched",
+      fromSeq: 1,
+      toSeq: 10,
+    });
+    expect(allMsgs.messages.map((m) => m.entryId)).toEqual([
+      "b1",
+      "b_abandoned",
+      "b2",
+      "b3",
+    ]);
+
+    // branchOnly follows b3 -> b2 -> mc1 (model_change) -> b1, skipping b_abandoned
+    const branchOnly = await readSessionWindow(db!, scope, {
+      sessionId: "branched",
+      branchOnly: true,
+    });
+    expect(branchOnly.messages.map((m) => m.entryId)).toEqual([
+      "b1",
+      "b2",
+      "b3",
+    ]);
+
+    // branchOnly + aroundEntryId must preserve descendants on the same branch
+    // so `after` still returns subsequent turns.
+    const branchAround = await readSessionWindow(db!, scope, {
+      sessionId: "branched",
+      aroundEntryId: "b2",
+      before: 1,
+      after: 1,
+      branchOnly: true,
+    });
+    expect(branchAround.messages.map((m) => m.entryId)).toEqual([
+      "b1",
+      "b2",
+      "b3",
+    ]);
+    expect(branchAround.hasMoreBefore).toBe(false);
+    expect(branchAround.hasMoreAfter).toBe(false);
+
+    // aroundEntryId windowing without branchOnly
+    const around = await readSessionWindow(db!, scope, {
+      sessionId: "branched",
+      aroundEntryId: "b2",
+      before: 1,
+      after: 1,
+    });
+    expect(around.messages.map((m) => m.entryId)).toEqual([
+      "b_abandoned",
+      "b2",
+      "b3",
+    ]);
+    expect(around.hasMoreBefore).toBe(true);
+    expect(around.hasMoreAfter).toBe(false);
   });
+
+  it.skipIf(!hasRipgrep())(
+    "supports re: regex search with role filtering, includeTools, and error reporting",
+    async () => {
+      const { db } = await syncIndex(scope);
+
+      const userOnly = await searchSessions(db!, scope, {
+        query: parseQuery("re:use(effect|state)"),
+        role: "user",
+      });
+      expect(userOnly.matches).toHaveLength(1);
+      expect(userOnly.matches[0]!.session.id).toBe("recent");
+      expect(
+        userOnly.matches[0]!.matches.every((m) => m.message.role === "user"),
+      ).toBe(true);
+
+      const toolsRegex = await searchSessions(db!, scope, {
+        query: parseQuery("re:items_g[0-9]+"),
+        includeTools: true,
+      });
+      expect(toolsRegex.matches).toHaveLength(1);
+      expect(toolsRegex.matches[0]!.matches[0]!.message.role).toBe(
+        "tool_result",
+      );
+
+      await expect(
+        searchSessions(db!, scope, { query: parseQuery("re:(unclosed") }),
+      ).rejects.toBeInstanceOf(RipgrepError);
+
+      await expect(
+        searchSessions(db!, scope, {
+          query: parseQuery("re:use"),
+          ripgrepCommand: "pi-session-search-missing-rg",
+        }),
+      ).rejects.toBeInstanceOf(RipgrepUnavailableError);
+    },
+  );
+
+  it("supports CamelCase sub-word matching, cross-turn multi-word intersection, compaction summaries, and excludeSessionPath", async () => {
+    const crossPath = await dir.write(
+      "cross.jsonl",
+      sessionFile([
+        header("cross", "/project", "2026-06-01T00:00:00.000Z"),
+        userLine("Should I switch to Ghostty?", "2026-06-01T00:01:00.000Z"),
+        assistantLine(
+          "Yes, configure window-colorspace = display-p3 for warm colors.",
+          [],
+          "2026-06-01T00:02:00.000Z",
+        ),
+        compactionLine(
+          "## Goal\nMigrate terminal stack to Ghostty with wide gamut rendering.",
+          "2026-06-01T00:03:00.000Z",
+        ),
+        branchSummaryLine(
+          "Abandoned Alacritty latency profiling branch.",
+          "2026-06-01T00:04:00.000Z",
+        ),
+      ]),
+    );
+
+    const { db } = await syncIndex(scope);
+
+    // CamelCase sub-word match ("effect" matches "useEffect")
+    const camel = await searchSessions(db!, scope, {
+      query: parseQuery("effect"),
+    });
+    expect(camel.matches.map((m) => m.session.id)).toContain("recent");
+
+    // Cross-turn multi-word query ("Ghostty" in turn 1 + "display-p3" in turn 2)
+    const crossTurn = await searchSessions(db!, scope, {
+      query: parseQuery("Ghostty display-p3"),
+    });
+    expect(crossTurn.matches.map((m) => m.session.id)).toEqual(["cross"]);
+    expect(crossTurn.matches[0]!.matches).toHaveLength(2);
+
+    // Cross-turn query mixing a regular token and a pure-punctuation token
+    await dir.write(
+      "cross-punct.jsonl",
+      sessionFile([
+        header("cross-punct", "/project", "2026-06-02T00:00:00.000Z"),
+        userLine("Checking Ghostty config", "2026-06-02T00:01:00.000Z"),
+        assistantLine(
+          "Strict equality uses === here.",
+          [],
+          "2026-06-02T00:02:00.000Z",
+        ),
+      ]),
+    );
+    const { db: db2 } = await syncIndex(scope);
+    const crossPunct = await searchSessions(db2!, scope, {
+      query: parseQuery("Ghostty ==="),
+    });
+    expect(crossPunct.matches.map((m) => m.session.id)).toEqual([
+      "cross-punct",
+    ]);
+    expect(crossPunct.matches[0]!.matches).toHaveLength(2);
+
+    // Compaction & branch summaries are searchable by default and via role="summary"
+    const summaryHit = await searchSessions(db!, scope, {
+      query: parseQuery("Alacritty profiling"),
+      role: "summary",
+    });
+    expect(summaryHit.matches.map((m) => m.session.id)).toEqual(["cross"]);
+    expect(summaryHit.matches[0]!.matches[0]!.message.role).toBe("summary");
+
+    // excludeSessionPath omits the active session while keeping other matches
+    const excluded = await searchSessions(db2!, scope, {
+      query: parseQuery("Ghostty"),
+      excludeSessionPath: crossPath,
+    });
+    expect(excluded.matches.map((m) => m.session.id)).toEqual(["cross-punct"]);
+  });
+
+  it.skipIf(!hasRipgrep())(
+    "preserves multiline ^ and $ anchors with accurate character offsets in re: mode",
+    async () => {
+      await dir.write(
+        "multiline.jsonl",
+        sessionFile([
+          header("multiline", "/project", "2026-07-01T00:00:00.000Z"),
+          userLine("第一行\nLineTwo\n第三行", "2026-07-01T00:00:01.000Z"),
+        ]),
+      );
+      const { db } = await syncIndex(scope);
+
+      const res = await searchSessions(db!, scope, {
+        query: parseQuery("re:^LineTwo$"),
+      });
+      expect(res.matches.map((m) => m.session.id)).toEqual(["multiline"]);
+      const dm = res.matches[0]!.matches[0]!;
+      const [start, end] = dm.ranges[0]!;
+      expect(dm.message.text.slice(start, end)).toBe("LineTwo");
+    },
+  );
 });

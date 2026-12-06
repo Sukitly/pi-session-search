@@ -22,10 +22,6 @@ export class RipgrepError extends Error {
   }
 }
 
-/**
- * rg prints multi-line diagnostics such as `rg: regex parse error:` followed
- * by the pattern and a final `error: unclosed group`. Prefer that last line.
- */
 function summarizeStderr(stderr: string): string {
   const lines = stderr
     .split("\n")
@@ -44,14 +40,13 @@ export class AbortError extends Error {
 }
 
 export interface RipgrepOptions {
-  /** Written to rg's stdin; rg searches it when no paths are given. */
+  /** Written to rg's stdin; rg searches stdin when no paths are given. */
   input?: string;
   signal?: AbortSignal;
   /** Executable override, mainly for tests. */
   command?: string;
 }
 
-/** Flags shared by every invocation: session directories are under ~/.pi. */
 export const RIPGREP_BASE_ARGS = [
   "--no-config",
   "--no-messages",
@@ -72,23 +67,17 @@ export function ripgrepCandidates(): string[] {
 
 let resolvedCommand: string | undefined;
 
-/**
- * Runs rg and resolves with stdout. Exit code 1 (no matches) resolves with an
- * empty string; exit code 2 rejects with RipgrepError; a missing executable
- * rejects with RipgrepUnavailableError; an aborted signal rejects with
- * AbortError after killing the process.
- */
 export async function runRipgrep(
   args: readonly string[],
   options: RipgrepOptions = {},
 ): Promise<string> {
   if (options.command) return spawnRipgrep(options.command, args, options);
-  // The previously working executable is tried first, but never exclusively:
-  // it may have been uninstalled while pi was running.
+
   const rest = ripgrepCandidates().filter(
     (candidate) => candidate !== resolvedCommand,
   );
   const candidates = resolvedCommand ? [resolvedCommand, ...rest] : rest;
+
   for (const candidate of candidates) {
     try {
       const output = await spawnRipgrep(candidate, args, options);
@@ -98,9 +87,8 @@ export async function runRipgrep(
       if (!(error instanceof RipgrepUnavailableError)) throw error;
     }
   }
+
   resolvedCommand = undefined;
-  // Report the whole candidate set. Naming only the last one would point at
-  // pi's private bin directory, which the user never chose.
   throw new RipgrepUnavailableError(
     `ripgrep (rg) not found. Looked for: ${candidates.join(", ")}`,
   );
@@ -116,26 +104,32 @@ function spawnRipgrep(
       reject(new AbortError());
       return;
     }
+
     const child = spawn(command, [...RIPGREP_BASE_ARGS, ...args], {
       stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       windowsHide: true,
     });
+
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     let settled = false;
+
     const settle = (fn: () => void) => {
       if (settled) return;
       settled = true;
       options.signal?.removeEventListener("abort", onAbort);
       fn();
     };
+
     const onAbort = () => {
       child.kill();
       settle(() => reject(new AbortError()));
     };
+
     options.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
     child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
+
     child.once("error", (error: NodeJS.ErrnoException) => {
       settle(() =>
         reject(
@@ -145,6 +139,7 @@ function spawnRipgrep(
         ),
       );
     });
+
     child.once("close", (code) => {
       settle(() => {
         if (code === 0 || code === 1) {
@@ -156,6 +151,7 @@ function spawnRipgrep(
         }
       });
     });
+
     if (options.input !== undefined && child.stdin) {
       child.stdin.on("error", () => {
         // rg may exit before consuming all input; the close handler reports.
@@ -165,65 +161,8 @@ function spawnRipgrep(
   });
 }
 
-const FILES_PER_INVOCATION = 400;
-
-/** Runs the same rg arguments over files in batches that fit the arg limit. */
-export async function runRipgrepOverFiles(
-  args: readonly string[],
-  files: readonly string[],
-  options: RipgrepOptions = {},
-): Promise<string> {
-  let output = "";
-  for (let i = 0; i < files.length; i += FILES_PER_INVOCATION) {
-    const batch = files.slice(i, i + FILES_PER_INVOCATION);
-    output += await runRipgrep([...args, "--", ...batch], options);
-  }
-  return output;
-}
-
-export interface RipgrepLine {
-  path: string;
-  lineNumber: number;
-  /** Line content or, with -o, the matched fragment. */
-  text: string;
-}
-
-/**
- * Parses `--with-filename --line-number --null` output, where each record is
- * `path\0lineNumber:text`.
- */
-export function parseRipgrepLines(output: string): RipgrepLine[] {
-  const lines: RipgrepLine[] = [];
-  let start = 0;
-  const length = output.length;
-  while (start < length) {
-    let end = output.indexOf("\n", start);
-    if (end === -1) end = length;
-    if (end > start) {
-      const record =
-        output.charCodeAt(end - 1) === 13 /* \r */
-          ? output.slice(start, end - 1)
-          : output.slice(start, end);
-      const nul = record.indexOf("\0");
-      const colon = nul === -1 ? -1 : record.indexOf(":", nul + 1);
-      if (nul !== -1 && colon !== -1) {
-        const lineNumber = Number(record.slice(nul + 1, colon));
-        if (Number.isInteger(lineNumber) && lineNumber > 0) {
-          lines.push({
-            path: record.slice(0, nul),
-            lineNumber,
-            text: record.slice(colon + 1),
-          });
-        }
-      }
-    }
-    start = end + 1;
-  }
-  return lines;
-}
-
 export interface RipgrepSubmatch {
-  /** Byte offsets within the line. */
+  /** UTF-8 byte offsets within the line. */
   start: number;
   end: number;
 }
@@ -233,7 +172,7 @@ export interface RipgrepJsonMatch {
   submatches: RipgrepSubmatch[];
 }
 
-/** Parses `--json` output, keeping only match records with text lines. */
+/** Parses `rg --json` output, keeping only match records with non-empty ranges. */
 export function parseRipgrepJson(output: string): RipgrepJsonMatch[] {
   const matches: RipgrepJsonMatch[] = [];
   for (const line of output.split("\n")) {

@@ -3,16 +3,20 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  closeSessionDatabase,
+  DB_FILENAME,
+  executeReadOnlySql,
   getSessionDatabase,
-  listRecentSessionsFromDb,
-  readSessionMetadata,
-  searchBM25ForUI,
-  searchSessionsBM25,
-  syncDatabase,
-  syncFtsBackground,
-  syncMetadataQuick,
-  tokenizeForFts,
+  SCHEMA_VERSION,
+  validateReadOnlySql,
 } from "../src/db";
+import { syncIndex } from "../src/indexer";
+import { listAllSessionMetas } from "../src/search";
+import {
+  buildFtsQuery,
+  splitCamelParts,
+  tokenizeDocument,
+} from "../src/tokenizer";
 import type { SessionScope } from "../src/types";
 import {
   assistantLine,
@@ -26,7 +30,41 @@ import {
   userLine,
 } from "./fixtures";
 
-describe("db", () => {
+describe("tokenizer", () => {
+  it("preserves term frequency and order and splits CamelCase sub-words", () => {
+    const tokens = tokenizeDocument("BM25 bm25 search BM25");
+    expect(tokens).toEqual(["bm25", "bm25", "search", "bm25"]);
+    expect(splitCamelParts("useEffect")).toEqual(["use", "effect"]);
+    expect(splitCamelParts("HTMLParser")).toEqual(["html", "parser"]);
+    expect(splitCamelParts("plain")).toEqual([]);
+    expect(tokenizeDocument("useEffect HTMLParser")).toEqual([
+      "useeffect",
+      "use",
+      "effect",
+      "htmlparser",
+      "html",
+      "parser",
+    ]);
+  });
+
+  it("emits contiguous CJK bi-grams plus trailing character for single-char recall", () => {
+    expect(tokenizeDocument("数据库")).toEqual(["数据", "据库", "库"]);
+    expect(tokenizeDocument("狗")).toEqual(["狗"]);
+  });
+
+  it("builds contiguous FTS5 phrases for 3+ char CJK and prefix for single char", () => {
+    expect(buildFtsQuery("狗").matchClause).toBe('"狗"*');
+    expect(buildFtsQuery("网吧").matchClause).toBe('"网吧"');
+    expect(buildFtsQuery("数据库").matchClause).toBe('"数据 据库"');
+    expect(buildFtsQuery("useEff", { prefixLastToken: true }).matchClause).toBe(
+      '"useeff"*',
+    );
+    expect(buildFtsQuery("===").matchClause).toBeUndefined();
+    expect(buildFtsQuery("src/db.ts").needsExactVerify).toBe(true);
+  });
+});
+
+describe("db and indexer", () => {
   let temp: TempDir;
   let scope: SessionScope;
 
@@ -43,279 +81,236 @@ describe("db", () => {
     await temp.cleanup();
   });
 
-  describe("tokenizeForFts", () => {
-    it("tokenizes English words and removes punctuation", () => {
-      const tokens = tokenizeForFts("Hello, World! BM25 search.");
-      expect(tokens).toContain("hello");
-      expect(tokens).toContain("world");
-      expect(tokens).toContain("bm25");
-      expect(tokens).toContain("search");
-    });
-
-    it("generates CJK bi-grams to prevent false positive substring matches", () => {
-      const tokens = tokenizeForFts("我在网吧上网");
-      expect(tokens).toContain("网吧");
-      expect(tokens).toContain("上网");
-    });
-
-    it("filters single Han characters when querying multi-character Chinese", () => {
-      const queryTokens = tokenizeForFts("网吧", true);
-      expect(queryTokens).toEqual(["网吧"]);
-    });
+  it("returns undefined database without creating files for non-existent directory", () => {
+    expect(getSessionDatabase(join(temp.path, "missing"))).toBeUndefined();
   });
 
-  describe("syncDatabase and search", () => {
-    it("indexes session files and performs BM25 search", async () => {
+  it("migrates legacy schema v1 databases cleanly to schema v2", async () => {
+    const legacyDbPath = join(temp.path, DB_FILENAME);
+    const legacy = new DatabaseSync(legacyDbPath);
+    legacy.exec(`
+      CREATE TABLE sessions_meta (path TEXT PRIMARY KEY, id TEXT);
+      PRAGMA user_version = 1;
+    `);
+    legacy.close();
+
+    await temp.write(
+      "session-a.jsonl",
+      sessionFile([
+        header("session-a", temp.path),
+        userLine("Migrated content"),
+      ]),
+    );
+
+    const synced = await syncIndex(scope);
+    expect(synced.db).toBeDefined();
+    expect(synced.updated).toBe(1);
+
+    const version = synced.db!.prepare("PRAGMA user_version").get() as {
+      user_version: number;
+    };
+    expect(version.user_version).toBe(SCHEMA_VERSION);
+    expect(listAllSessionMetas(synced.db!, scope).map((s) => s.id)).toEqual([
+      "session-a",
+    ]);
+  });
+
+  it("performs true append-only incremental sync without deleting existing message rowids", async () => {
+    await temp.write(
+      "active.jsonl",
+      sessionFile([
+        header("active", temp.path, "2026-05-01T00:00:00.000Z"),
+        userLine("First turn", "2026-05-01T00:01:00.000Z"),
+      ]),
+    );
+
+    const first = await syncIndex(scope);
+    expect(first.updated).toBe(1);
+    const firstRow = first
+      .db!.prepare(
+        "SELECT rowid, seq, content FROM messages WHERE session_id = 'active'",
+      )
+      .get() as { rowid: number; seq: number; content: string };
+    expect(firstRow.seq).toBe(1);
+
+    // Append second turn to the exact same file.
+    await temp.append(
+      "active.jsonl",
+      `${assistantLine("Second turn reply", [], "2026-05-01T00:02:00.000Z")}\n${sessionInfoLine("Renamed Live")}\n`,
+    );
+
+    const second = await syncIndex(scope);
+    expect(second.updated).toBe(1);
+
+    const allRows = second
+      .db!.prepare(
+        "SELECT rowid, seq, content FROM messages WHERE session_id = 'active' ORDER BY seq ASC",
+      )
+      .all() as Array<{ rowid: number; seq: number; content: string }>;
+
+    // Original rowid must remain untouched (proves true append, not delete+reinsert).
+    expect(allRows).toHaveLength(2);
+    expect(allRows[0]!.rowid).toBe(firstRow.rowid);
+    expect(allRows[1]!.seq).toBe(2);
+    expect(allRows[1]!.content).toBe("Second turn reply");
+
+    const metas = listAllSessionMetas(second.db!, scope);
+    expect(metas[0]!.name).toBe("Renamed Live");
+    expect(metas[0]!.messageCount).toBe(2);
+
+    // Third sync with no changes skips immediately.
+    const third = await syncIndex(scope);
+    expect(third.scanned).toBe(0);
+    expect(third.updated).toBe(0);
+  });
+
+  it("detects in-place overwrites even when file grows and rebuilds cleanly", async () => {
+    const file = await temp.write(
+      "session-a.jsonl",
+      sessionFile([header("session-a", temp.path), userLine("Initial text")]),
+      1_700_000_000_000,
+    );
+
+    await syncIndex(scope);
+
+    // Overwrite in place with longer content (same inode, larger size, different prefix).
+    await temp.write(
+      "session-a.jsonl",
+      sessionFile([
+        header("session-a", temp.path),
+        userLine("Completely replaced initial prompt with brand new keywords"),
+      ]),
+      1_700_000_005_000,
+    );
+
+    const res = await syncIndex(scope);
+    expect(res.updated).toBe(1);
+
+    const rows = res
+      .db!.prepare("SELECT content FROM messages WHERE session_path = ?")
+      .all(file) as Array<{ content: string }>;
+    expect(rows.map((r) => r.content)).toEqual([
+      "Completely replaced initial prompt with brand new keywords",
+    ]);
+
+    // Delete file and verify indexed rowid cleanup.
+    await rm(file);
+    const afterDelete = await syncIndex(scope);
+    expect(afterDelete.deleted).toBe(1);
+    expect(listAllSessionMetas(afterDelete.db!, scope)).toEqual([]);
+  });
+
+  it("blocks write/multi-statement SQL and isolates sessions_query by cwd when filterByCwd is true", async () => {
+    await temp.write(
+      "mine.jsonl",
+      sessionFile([header("mine", "/project-a/"), userLine("Secret A")]),
+    );
+    await temp.write(
+      "other.jsonl",
+      sessionFile([header("other", "/project-b"), userLine("Secret B")]),
+    );
+
+    const scopedA: SessionScope = {
+      cwd: "/project-a",
+      sessionDir: temp.path,
+      filterByCwd: true,
+    };
+    await syncIndex(scopedA);
+
+    // Scoped read sees only project-a.
+    const queryA = executeReadOnlySql(
+      scopedA,
+      "SELECT id, title FROM sessions ORDER BY id ASC",
+    );
+    expect(queryA.rows).toEqual([{ id: "mine", title: "Secret A" }]);
+
+    const msgQueryA = executeReadOnlySql(
+      scopedA,
+      "SELECT session_id, content FROM messages",
+    );
+    expect(msgQueryA.rows).toEqual([
+      { session_id: "mine", content: "Secret A" },
+    ]);
+
+    // Attempting to bypass shadowing via main. is rejected.
+    expect(() =>
+      executeReadOnlySql(scopedA, "SELECT * FROM main.sessions"),
+    ).toThrow(/main\./);
+
+    // Writes and multi-statement queries are rejected.
+    expect(() => validateReadOnlySql("DELETE FROM sessions", false)).toThrow();
+    expect(() =>
+      validateReadOnlySql("SELECT 1; DROP TABLE sessions", false),
+    ).toThrow();
+    expect(() => validateReadOnlySql("PRAGMA user_version", false)).toThrow();
+
+    // Unscoped read sees both sessions and respects row limits.
+    const unscoped = executeReadOnlySql(
+      scope,
+      "SELECT id FROM sessions ORDER BY id ASC",
+      { limit: 1 },
+    );
+    expect(unscoped.rowCount).toBe(1);
+    expect(unscoped.truncated).toBe(true);
+
+    closeSessionDatabase(temp.path);
+  });
+
+  it("isolates conversation_fts from tools_fts and deduplicates concurrent syncIndex calls", async () => {
+    await temp.write(
+      "split.jsonl",
+      sessionFile([
+        header("split", temp.path),
+        userLine("hello conversation"),
+        toolCallOnlyLine("ls tool_only_token"),
+        toolResultLine("output tool_only_token"),
+      ]),
+    );
+
+    const abortOne = new AbortController();
+    const [r1, r2, r3] = await Promise.all([
+      syncIndex(scope),
+      syncIndex(scope),
+      syncIndex(scope, { signal: abortOne.signal }),
+    ]);
+
+    // All concurrent callers receive the shared synced db without lock errors.
+    expect(r1.db).toBeDefined();
+    expect(r2.db).toBe(r1.db);
+    expect(r3.db).toBe(r1.db);
+    expect(r1.updated).toBe(1);
+    expect(r2.updated).toBe(1);
+
+    const convRows = r1
+      .db!.prepare(
+        "SELECT rowid FROM conversation_fts WHERE tokens MATCH '\"tool\"'",
+      )
+      .all();
+    const toolRows = r1
+      .db!.prepare("SELECT rowid FROM tools_fts WHERE tokens MATCH '\"tool\"'")
+      .all();
+    expect(convRows).toHaveLength(0);
+    expect(toolRows).toHaveLength(2);
+  });
+
+  it("indexes multi-batch cold sessions accurately through the bounded concurrent pipeline", async () => {
+    for (let i = 0; i < 15; i++) {
+      const id = `batch-${String(i).padStart(2, "0")}`;
       await temp.write(
-        "session-a.jsonl",
+        `2026-05-${String(i + 1).padStart(2, "0")}_${id}.jsonl`,
         sessionFile([
-          header("session-a", temp.path),
-          userLine("How do I use React useEffect hooks?"),
-          assistantLine(
-            "You can use useEffect for side effects in components.",
+          header(
+            id,
+            temp.path,
+            `2026-05-${String(i + 1).padStart(2, "0")}T00:00:00.000Z`,
           ),
+          userLine(`Session prompt number ${i}`),
         ]),
       );
+    }
 
-      await temp.write(
-        "session-b.jsonl",
-        sessionFile([
-          header("session-b", temp.path),
-          userLine("在网吧玩游戏"),
-          assistantLine("网吧的环境比想象中轻松。"),
-        ]),
-      );
-
-      const db = getSessionDatabase(scope.sessionDir);
-      syncDatabase(db, scope);
-
-      const recent = listRecentSessionsFromDb(db);
-      expect(recent.length).toBe(2);
-
-      // Search English
-      const uiResult = searchBM25ForUI(db, "useEffect", recent);
-      expect(uiResult.matches.length).toBe(1);
-      expect(uiResult.matches[0].session.id).toBe("session-a");
-      expect(uiResult.matches[0].hitCount).toBeGreaterThan(0);
-
-      // Search Chinese Bi-gram
-      const cnResult = searchBM25ForUI(db, "网吧", recent);
-      expect(cnResult.matches.length).toBe(1);
-      expect(cnResult.matches[0].session.id).toBe("session-b");
-
-      // Search BM25 structured
-      const structured = searchSessionsBM25(db, {
-        query: "useEffect",
-        limit: 5,
-        maxMatchesPerSession: 5,
-        snippetContext: 50,
-        includeFullText: true,
-      });
-
-      expect(structured.totalSessions).toBe(1);
-      expect(structured.sessions[0].id).toBe("session-a");
-      expect(structured.sessions[0].matches.length).toBeGreaterThan(0);
-      expect(structured.sessions[0].matches[0].snippets[0].text).toContain(
-        "[useEffect]",
-      );
-    });
-
-    it("incrementally updates when files change or are deleted", async () => {
-      const fileA = await temp.write(
-        "session-a.jsonl",
-        sessionFile([header("session-a", temp.path), userLine("Initial text")]),
-      );
-
-      const db = getSessionDatabase(scope.sessionDir);
-      syncDatabase(db, scope);
-      expect(listRecentSessionsFromDb(db).length).toBe(1);
-
-      // Update file A
-      await temp.write(
-        "session-a.jsonl",
-        sessionFile([
-          header("session-a", temp.path),
-          userLine("Updated text with new keywords"),
-        ]),
-      );
-
-      syncDatabase(db, scope);
-      const res = searchBM25ForUI(db, "keywords", listRecentSessionsFromDb(db));
-      expect(res.matches.length).toBe(1);
-
-      // Delete file A
-      await rm(fileA);
-      syncDatabase(db, scope);
-      expect(listRecentSessionsFromDb(db).length).toBe(0);
-    });
-
-    it("syncMetadataQuick streams progressive updates and syncFtsBackground indexes messages", async () => {
-      const file1 = await temp.write(
-        "2026-09-02T10-00-00-000Z_session-1.jsonl",
-        sessionFile([
-          header("session-1", temp.path),
-          userLine("First session topic"),
-          assistantLine("Answer for first session"),
-        ]),
-      );
-
-      const meta1 = await readSessionMetadata(file1, 12345);
-      expect(meta1).toBeDefined();
-      expect(meta1?.id).toBe("session-1");
-      expect(meta1?.title).toBe("First session topic");
-
-      await temp.write(
-        "2026-09-02T11-00-00-000Z_session-2.jsonl",
-        sessionFile([
-          header("session-2", temp.path),
-          userLine("Second session topic with uniqueKeyword"),
-          assistantLine("Answer for second session"),
-        ]),
-      );
-
-      const db = getSessionDatabase(scope.sessionDir);
-      const progressCalls: Array<{ loaded: number; count: number }> = [];
-
-      const sessions = await syncMetadataQuick(db, scope, {
-        onProgress: (loaded, _total, partial) => {
-          progressCalls.push({ loaded, count: partial.length });
-        },
-      });
-
-      expect(sessions.length).toBe(2);
-      expect(progressCalls.length).toBeGreaterThan(0);
-      expect(progressCalls[0].count).toBeGreaterThanOrEqual(1);
-
-      // Metadata is stored in DB immediately
-      const recent = listRecentSessionsFromDb(db);
-      expect(recent.length).toBe(2);
-
-      // Before background FTS, keyword search finds 0
-      const beforeFts = searchBM25ForUI(db, "uniqueKeyword", recent);
-      expect(beforeFts.matches.length).toBe(0);
-
-      // Run background FTS
-      let indexedCount = 0;
-      await syncFtsBackground(db, scope, {
-        onFileIndexed: () => {
-          indexedCount++;
-        },
-      });
-
-      expect(indexedCount).toBe(2);
-
-      // After background FTS, keyword search finds session-2
-      const afterFts = searchBM25ForUI(db, "uniqueKeyword", recent);
-      expect(afterFts.matches.length).toBe(1);
-      expect(afterFts.matches[0].session.id).toBe("session-2");
-    });
-
-    it("uses the latest message timestamp and latest session_info name for resumed sessions", async () => {
-      const tCreatedOld = "2026-10-22T05:41:16.587Z";
-      const tFirstMsgOld = "2026-10-22T05:42:00.000Z";
-      const tCreatedNew = "2026-10-28T16:52:33.381Z";
-      const tFirstMsgNew = "2026-10-28T16:53:10.000Z";
-      const tResumedOld = "2026-10-30T02:27:25.876Z";
-
-      // Older session file that was resumed later on Oct 30 and renamed after the first message
-      await temp.write(
-        "2026-10-22T05-41-16-587Z_old-resumed.jsonl",
-        sessionFile([
-          header("old-resumed", temp.path, tCreatedOld),
-          userLine("你看看这个设计文档", tFirstMsgOld),
-          assistantLine("好的", [], tFirstMsgOld),
-          toolResultLine("large tool output", tFirstMsgOld),
-          sessionInfoLine("Renamed After First Message"),
-          userLine("继续修改", tResumedOld),
-          toolCallOnlyLine("ls", tResumedOld),
-        ]),
-      );
-
-      // Newer created session file that was not touched after Oct 28
-      await temp.write(
-        "2026-10-28T16-52-33-381Z_new-untouched.jsonl",
-        sessionFile([
-          header("new-untouched", temp.path, tCreatedNew),
-          userLine("当前 pi 的 TUI 怎么设置", tFirstMsgNew),
-          assistantLine("默认已开启", [], tFirstMsgNew),
-        ]),
-      );
-
-      const db = getSessionDatabase(scope.sessionDir);
-      const scanned = await syncMetadataQuick(db, scope);
-
-      expect(scanned.map((s) => s.id)).toEqual([
-        "old-resumed",
-        "new-untouched",
-      ]);
-      expect(scanned[0]?.modified).toBe(Date.parse(tResumedOld));
-      expect(scanned[0]?.name).toBe("Renamed After First Message");
-      expect(scanned[1]?.modified).toBe(Date.parse(tFirstMsgNew));
-
-      await syncFtsBackground(db, scope);
-      const fromDb = listRecentSessionsFromDb(db);
-      expect(fromDb.map((s) => s.id)).toEqual(["old-resumed", "new-untouched"]);
-      expect(fromDb[0]?.modified).toBe(Date.parse(tResumedOld));
-      expect(fromDb[0]?.name).toBe("Renamed After First Message");
-    });
-
-    it("migrates user_version 0 databases by forcing a metadata rescan while preserving indexed_mtime_ms", async () => {
-      const tInitial = "2026-10-22T05:42:00.000Z";
-      const tLatest = "2026-10-30T02:27:25.876Z";
-      const mtimeMs = 1793327245000;
-
-      const filePath = await temp.write(
-        "2026-10-22T05-41-16-587Z_migrated.jsonl",
-        sessionFile([
-          header("migrated", temp.path, tInitial),
-          userLine("First prompt", tInitial),
-          assistantLine("Later reply", [], tLatest),
-        ]),
-        mtimeMs,
-      );
-
-      // Simulate a pre-fix user_version=0 database with stale modified timestamp
-      const rawDb = new DatabaseSync(
-        join(scope.sessionDir, ".session-search.db"),
-      );
-      rawDb.exec(`
-        CREATE TABLE sessions_meta (
-          path TEXT PRIMARY KEY,
-          id TEXT NOT NULL,
-          cwd TEXT,
-          name TEXT,
-          title TEXT,
-          modified INTEGER,
-          mtime_ms REAL NOT NULL,
-          indexed_mtime_ms REAL
-        );
-        PRAGMA user_version = 0;
-      `);
-      rawDb
-        .prepare("INSERT INTO sessions_meta VALUES (?, ?, ?, NULL, ?, ?, ?, ?)")
-        .run(
-          filePath,
-          "migrated",
-          temp.path,
-          "First prompt",
-          Date.parse(tInitial),
-          mtimeMs,
-          mtimeMs,
-        );
-      rawDb.close();
-
-      const db = getSessionDatabase(scope.sessionDir);
-      const refreshed = await syncMetadataQuick(db, scope);
-      expect(refreshed[0]?.modified).toBe(Date.parse(tLatest));
-
-      // Because indexed_mtime_ms was preserved, syncFtsBackground does not need to re-index
-      let reindexed = 0;
-      await syncFtsBackground(db, scope, {
-        onFileIndexed: () => {
-          reindexed++;
-        },
-      });
-      expect(reindexed).toBe(0);
-    });
+    const res = await syncIndex(scope);
+    expect(res.updated).toBe(15);
+    expect(listAllSessionMetas(res.db!, scope)).toHaveLength(15);
   });
 });
