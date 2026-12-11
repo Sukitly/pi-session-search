@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { MessageRole, SessionScope, SessionsQueryResult } from "./types";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 export const DB_FILENAME = ".session-search.db";
 
 const dbCache = new Map<string, DatabaseSync>();

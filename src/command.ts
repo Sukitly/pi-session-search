@@ -46,6 +46,7 @@ export function registerResumeSearch(pi: ExtensionAPI): void {
                 limit: 200,
                 maxMatchesPerSession: 20,
                 prefixLastToken: true,
+                sortBy: "recent",
                 signal,
               });
               return {

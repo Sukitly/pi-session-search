@@ -102,6 +102,7 @@ export class SessionSearchView implements Component, Focusable {
   private rows: Row[] = [];
   private truncated = 0;
   private selectedIndex = 0;
+  private selectionTouched = false;
   private pendingSelectionPath: string | undefined;
   private searchError: string | undefined;
   private searching = false;
@@ -145,7 +146,9 @@ export class SessionSearchView implements Component, Focusable {
   }
 
   setSessions(sessions: SessionMeta[]): void {
-    const previousPath = this.getSelectedSessionPath();
+    const previousPath = this.selectionTouched
+      ? (this.pendingSelectionPath ?? this.getSelectedSessionPath())
+      : undefined;
     this.sessions = sessions;
     this.loadError = undefined;
     this.pendingSelectionPath = previousPath;
@@ -219,6 +222,7 @@ export class SessionSearchView implements Component, Focusable {
     if (this.input.getValue() !== before) {
       this.parsed = parseQuery(this.input.getValue());
       this.selectedIndex = 0;
+      this.selectionTouched = false;
       this.pendingSelectionPath = undefined;
       this.runSearch(false);
     }
@@ -459,6 +463,7 @@ export class SessionSearchView implements Component, Focusable {
 
   private moveSelection(delta: number): void {
     if (this.rows.length === 0) return;
+    this.selectionTouched = true;
     this.pendingSelectionPath = undefined;
     this.selectedIndex = Math.max(
       0,
@@ -481,6 +486,11 @@ export class SessionSearchView implements Component, Focusable {
   }
 
   private applySelectionAfterUpdate(): void {
+    if (!this.selectionTouched) {
+      this.selectedIndex = 0;
+      this.pendingSelectionPath = undefined;
+      return;
+    }
     if (this.pendingSelectionPath) {
       const preserved = this.rows.findIndex(
         (row) => row.session.path === this.pendingSelectionPath,

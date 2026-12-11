@@ -383,6 +383,8 @@ export function listSessionsFromDb(
   };
 }
 
+export type SessionSortOrder = "relevance" | "recent";
+
 export interface UnifiedSearchOptions {
   query: ParsedQuery;
   sessionId?: string;
@@ -395,6 +397,8 @@ export interface UnifiedSearchOptions {
   maxMatchesPerSession?: number;
   /** Enables trailing prefix wildcard for as-you-type /rs search. */
   prefixLastToken?: boolean;
+  /** Ordering of matched sessions: BM25 relevance (default) or most recent activity. */
+  sortBy?: SessionSortOrder;
   signal?: AbortSignal;
   ripgrepCommand?: string;
 }
@@ -968,6 +972,7 @@ function searchCrossTurnSessions(
     untilMs?: number;
     neededSessions: number;
     maxMatchesPerSession: number;
+    sortBy: SessionSortOrder;
   },
 ): { matches: SessionMatch[]; extraCount: number } {
   if (terms.length < 2 || filterOptions.neededSessions <= 0) {
@@ -1084,7 +1089,11 @@ function searchCrossTurnSessions(
     });
   }
 
-  verified.sort((a, b) => a.score - b.score || b.modified - a.modified);
+  verified.sort((a, b) =>
+    filterOptions.sortBy === "recent"
+      ? b.modified - a.modified || a.score - b.score
+      : a.score - b.score || b.modified - a.modified,
+  );
 
   const chosen = verified
     .slice(0, filterOptions.neededSessions)
@@ -1139,6 +1148,7 @@ export async function searchSessions(
   }
 
   const prefixLastToken = options.prefixLastToken ?? false;
+  const sortBy: SessionSortOrder = options.sortBy ?? "relevance";
   const built = buildFtsQuery(query.needle, {
     caseSensitive: query.caseSensitive,
     prefixLastToken,
@@ -1178,6 +1188,15 @@ export async function searchSessions(
       sqlParams,
     );
 
+    const topSessionOrder =
+      sortBy === "recent"
+        ? "modified_at DESC, session_score ASC"
+        : "session_score ASC, modified_at DESC";
+    const finalSessionOrder =
+      sortBy === "recent"
+        ? "s_modified_at DESC, session_score ASC, msg_rn ASC"
+        : "session_score ASC, s_modified_at DESC, msg_rn ASC";
+
     const sql = `
       ${cteSql},
       per_session AS (
@@ -1193,9 +1212,10 @@ export async function searchSessions(
         SELECT
           session_path,
           matched_msgs,
-          (best_rank * (1.0 + 0.15 * min(matched_msgs - 1, 20))) AS session_score
+          (best_rank * (1.0 + 0.15 * min(matched_msgs - 1, 20))) AS session_score,
+          modified_at
         FROM per_session
-        ORDER BY session_score ASC, modified_at DESC
+        ORDER BY ${topSessionOrder}
         LIMIT ?
       ),
       ranked_msgs AS (
@@ -1213,7 +1233,7 @@ export async function searchSessions(
       SELECT *
       FROM ranked_msgs
       WHERE msg_rn <= ?
-      ORDER BY session_score ASC, s_modified_at DESC, msg_rn ASC
+      ORDER BY ${finalSessionOrder}
     `;
 
     rows = db
@@ -1296,17 +1316,26 @@ export async function searchSessions(
 
   const ordered = Array.from(groups.values()).sort((a, b) => a.order - b.order);
   let truncatedSessions = Math.max(0, ordered.length - limit);
-  const chosen: SessionMatch[] = ordered.slice(0, limit).map((g) => ({
+  let chosen: SessionMatch[] = ordered.slice(0, limit).map((g) => ({
     session: g.meta,
     matches: g.matches,
     hitCount: g.hitCount,
     capped: g.capped,
   }));
 
-  // Stage 2: Cross-turn session intersection for multi-word queries when
-  // single-message matches did not fill the requested session limit.
-  if (built.terms.length > 1 && chosen.length < limit) {
-    const excludedPaths = new Set(chosen.map((c) => c.session.path));
+  // Stage 2: Cross-turn session intersection for multi-word queries.
+  // In "relevance" mode, append cross-turn matches when Stage 1 did not fill
+  // the requested limit. In "recent" mode, merge cross-turn matches and rank
+  // the combined set strictly by latest activity descending.
+  if (
+    built.terms.length > 1 &&
+    (chosen.length < limit || sortBy === "recent")
+  ) {
+    const excludedPaths = new Set(
+      sortBy === "recent"
+        ? ordered.map((g) => g.meta.path)
+        : chosen.map((c) => c.session.path),
+    );
     const crossTurn = searchCrossTurnSessions(
       db,
       scope,
@@ -1320,12 +1349,22 @@ export async function searchSessions(
         excludeSessionPath: options.excludeSessionPath,
         sinceMs,
         untilMs,
-        neededSessions: limit - chosen.length,
+        neededSessions: sortBy === "recent" ? limit : limit - chosen.length,
         maxMatchesPerSession,
+        sortBy,
       },
     );
-    chosen.push(...crossTurn.matches);
-    truncatedSessions += crossTurn.extraCount;
+    if (sortBy === "recent") {
+      const combined = [...chosen, ...crossTurn.matches].sort(
+        (a, b) => b.session.modified - a.session.modified,
+      );
+      const mergeOverflow = Math.max(0, combined.length - limit);
+      chosen = combined.slice(0, limit);
+      truncatedSessions += mergeOverflow + crossTurn.extraCount;
+    } else {
+      chosen.push(...crossTurn.matches);
+      truncatedSessions += crossTurn.extraCount;
+    }
   }
 
   return {

@@ -85,7 +85,7 @@ describe("db and indexer", () => {
     expect(getSessionDatabase(join(temp.path, "missing"))).toBeUndefined();
   });
 
-  it("migrates legacy schema v1 databases cleanly to schema v2", async () => {
+  it("migrates legacy schema databases cleanly to current SCHEMA_VERSION", async () => {
     const legacyDbPath = join(temp.path, DB_FILENAME);
     const legacy = new DatabaseSync(legacyDbPath);
     legacy.exec(`

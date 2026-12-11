@@ -116,7 +116,8 @@ export async function listSessionFiles(
       }),
   );
 
-  // Newest timestamp-prefixed filenames first for better progressive UX.
-  files.sort((a, b) => b.path.localeCompare(a.path));
+  // Most recently modified files first so recently active resumed sessions
+  // appear at the top during progressive sync.
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs || b.path.localeCompare(a.path));
   return files;
 }
