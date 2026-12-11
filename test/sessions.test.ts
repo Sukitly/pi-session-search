@@ -95,13 +95,23 @@ describe("listSessionFiles", () => {
     });
   });
 
-  it("lists only top-level .jsonl files with size, mtime, and inode", async () => {
+  it("lists only top-level .jsonl files ordered by mtime descending", async () => {
     await dir.write("notes.txt", "ignored");
-    await dir.write("2026-01-01_a.jsonl", sessionFile([header("a", "/p")]));
-    await dir.write("2026-01-02_b.jsonl", sessionFile([header("b", "/p")]));
+    await dir.write(
+      "2026-01-01_a.jsonl",
+      sessionFile([header("a", "/p")]),
+      1_700_000_200_000,
+    );
+    await dir.write(
+      "2026-01-02_b.jsonl",
+      sessionFile([header("b", "/p")]),
+      1_700_000_100_000,
+    );
     const files = await listSessionFiles(dir.path);
     expect(files).toHaveLength(2);
-    expect(files[0]!.path.endsWith("2026-01-02_b.jsonl")).toBe(true);
+    // Older filename with newer mtime must come first for progressive sync.
+    expect(files[0]!.path.endsWith("2026-01-01_a.jsonl")).toBe(true);
+    expect(files[1]!.path.endsWith("2026-01-02_b.jsonl")).toBe(true);
     expect(files[0]!.size).toBeGreaterThan(0);
     expect(files[0]!.ino).toBeGreaterThan(0);
   });
@@ -320,5 +330,34 @@ describe("parseSessionIncremental", () => {
     expect(parents?.get("e1")).toBeNull();
     expect(parents?.get("m1")).toBe("e1");
     expect(parents?.get("e2")).toBe("m1");
+  });
+
+  it("prefers numeric message.timestamp over entry.timestamp to match pi /resume", async () => {
+    const msgTs = Date.parse("2026-01-01T00:05:00.000Z");
+    const entryTs = "2026-01-01T00:06:30.000Z";
+    const line = JSON.stringify({
+      type: "message",
+      id: "m1",
+      parentId: null,
+      timestamp: entryTs,
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Completed reply" }],
+        timestamp: msgTs,
+      },
+    });
+    const file = await dir.write(
+      "msg-ts.jsonl",
+      sessionFile([header("msg-ts", "/project", T0), line]),
+    );
+
+    const parsed = await parseSessionIncremental({
+      filePath: file,
+      startOffset: 0,
+      nextSeq: 1,
+    });
+
+    expect(parsed.state.lastActivity).toBe(msgTs);
+    expect(parsed.messages[0]!.timestamp).toBe(msgTs);
   });
 });

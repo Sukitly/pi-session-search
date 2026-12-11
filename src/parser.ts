@@ -68,15 +68,15 @@ function parseEntryTimestamp(
   entryTimestamp: unknown,
   messageTimestamp?: unknown,
 ): number | undefined {
-  if (typeof entryTimestamp === "string") {
-    const parsed = Date.parse(entryTimestamp);
-    if (!Number.isNaN(parsed)) return parsed;
-  }
   if (
     typeof messageTimestamp === "number" &&
     Number.isFinite(messageTimestamp)
   ) {
     return messageTimestamp;
+  }
+  if (typeof entryTimestamp === "string") {
+    const parsed = Date.parse(entryTimestamp);
+    if (!Number.isNaN(parsed)) return parsed;
   }
   return undefined;
 }

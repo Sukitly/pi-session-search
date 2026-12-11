@@ -204,6 +204,25 @@ describe("SessionSearchView", () => {
     );
   });
 
+  it("keeps selection pinned to the latest top session until the user navigates", () => {
+    const h = createView();
+    const initial = sessions();
+    h.view.setSessions(initial);
+    expect(h.view.getSelectedSessionPath()).toBe("/s/recent.jsonl");
+
+    // Simulate background sync discovering newer active sessions before any cursor move.
+    const refreshed: SessionMeta[] = [
+      makeSession({
+        path: "/s/brand-new.jsonl",
+        title: "brand new active session",
+        modified: NOW,
+      }),
+      ...initial,
+    ];
+    h.view.setSessions(refreshed);
+    expect(h.view.getSelectedSessionPath()).toBe("/s/brand-new.jsonl");
+  });
+
   it("preserves the selected session across asynchronous setSessions refreshes", async () => {
     const h = createView({ initialQuery: "useeffect" });
     h.view.setSessions(sessions());

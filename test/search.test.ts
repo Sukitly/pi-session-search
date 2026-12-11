@@ -294,6 +294,76 @@ describe("searchSessions and readSessionWindow", () => {
     expect(res.matches[0]!.session.id).toBe("tf-high");
     expect(res.truncated).toBe(true);
     expect(res.truncatedSessions).toBe(1);
+
+    // sortBy: "recent" ranks by latest activity descending regardless of BM25 score.
+    const recentFirst = await searchSessions(db!, scope, {
+      query: parseQuery("alpha"),
+      sortBy: "recent",
+    });
+    expect(recentFirst.matches.map((m) => m.session.id)).toEqual([
+      "tf-low",
+      "tf-high",
+    ]);
+
+    const recentLimited = await searchSessions(db!, scope, {
+      query: parseQuery("alpha"),
+      sortBy: "recent",
+      limit: 1,
+    });
+    expect(recentLimited.matches.map((m) => m.session.id)).toEqual(["tf-low"]);
+    expect(recentLimited.truncated).toBe(true);
+    expect(recentLimited.truncatedSessions).toBe(1);
+  });
+
+  it("orders merged single-message and cross-turn matches by latest activity in recent mode", async () => {
+    await dir.write(
+      "old-single.jsonl",
+      sessionFile([
+        header("old-single", "/project", "2026-01-01T00:00:00.000Z"),
+        userLine("mercury venus in one turn", "2026-01-01T00:01:00.000Z"),
+      ]),
+    );
+    await dir.write(
+      "new-cross.jsonl",
+      sessionFile([
+        header("new-cross", "/project", "2026-08-01T00:00:00.000Z"),
+        userLine("mercury in turn one", "2026-08-01T00:01:00.000Z"),
+        assistantLine("venus in turn two", [], "2026-08-01T00:02:00.000Z"),
+      ]),
+    );
+
+    const { db } = await syncIndex(scope);
+
+    // Relevance mode keeps single-message match ahead of cross-turn fallback.
+    const byRelevance = await searchSessions(db!, scope, {
+      query: parseQuery("mercury venus"),
+    });
+    expect(byRelevance.matches.map((m) => m.session.id)).toEqual([
+      "old-single",
+      "new-cross",
+    ]);
+
+    // Recent mode strictly orders by latest activity descending across both stages.
+    const byRecent = await searchSessions(db!, scope, {
+      query: parseQuery("mercury venus"),
+      sortBy: "recent",
+    });
+    expect(byRecent.matches.map((m) => m.session.id)).toEqual([
+      "new-cross",
+      "old-single",
+    ]);
+
+    // Even when limit=1 and Stage 1 has a match, recent mode surfaces the newer cross-turn match.
+    const byRecentLimit1 = await searchSessions(db!, scope, {
+      query: parseQuery("mercury venus"),
+      sortBy: "recent",
+      limit: 1,
+    });
+    expect(byRecentLimit1.matches.map((m) => m.session.id)).toEqual([
+      "new-cross",
+    ]);
+    expect(byRecentLimit1.truncated).toBe(true);
+    expect(byRecentLimit1.truncatedSessions).toBe(1);
   });
 
   it("supports date range filters on listSessionsFromDb and searchSessions", async () => {
