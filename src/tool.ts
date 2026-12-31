@@ -206,6 +206,7 @@ export const sessionsSearchTool = defineTool({
   promptSnippet:
     "Search past sessions with SQLite FTS5 BM25 or 're:' regex; follow up with sessions_read to inspect surrounding turns",
   promptGuidelines: [
+    "After a context compaction, earlier details of the current session are missing from context but still stored. When you need one (an exact decision, command, error, or file detail), do not guess from the summary: call sessions_search with sessionId set to the current session ID ($PI_SESSION_ID in bash), then sessions_read.",
     "When retrieving past session context, use sessions_search to locate relevant seq/entryId hits, then call sessions_read (aroundEntryId or fromSeq/toSeq) to read surrounding verbatim turns instead of guessing from snippets.",
     "Set includeTools: true on sessions_search or sessions_read when looking for past commands, SQL queries, stack traces, or tool outputs.",
   ],

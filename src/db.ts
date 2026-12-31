@@ -191,63 +191,74 @@ export function deleteSessionRows(db: DatabaseSync, sessionPath: string): void {
 // Scoped, Read-Only SQL Execution for `sessions_query`
 // ---------------------------------------------------------------------------
 
-function stripSqlCommentsAndLiterals(sql: string): string {
-  let out = "";
-  let i = 0;
-  const n = sql.length;
-  while (i < n) {
-    const ch = sql[i]!;
-    const next = sql[i + 1];
-    if (ch === "-" && next === "-") {
-      i += 2;
-      while (i < n && sql[i] !== "\n") i++;
-      out += " ";
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < n && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
-      i += 2;
-      out += " ";
-      continue;
-    }
-    if (ch === "'") {
-      i++;
-      while (i < n) {
-        if (sql[i] === "'" && sql[i + 1] === "'") {
-          i += 2;
-        } else if (sql[i] === "'") {
-          i++;
-          break;
-        } else {
-          i++;
-        }
-      }
-      out += "''";
-      continue;
-    }
-    if (ch === '"') {
-      out += ch;
-      i++;
-      while (i < n) {
-        out += sql[i];
-        if (sql[i] === '"' && sql[i + 1] === '"') {
-          out += sql[i + 1];
-          i += 2;
-        } else if (sql[i] === '"') {
-          i++;
-          break;
-        } else {
-          i++;
-        }
-      }
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out;
+interface SqlToken {
+  kind: "word" | "quoted" | "punctuation";
+  /** Unquoted text; for quoted tokens the content with doubled quotes undone. */
+  value: string;
 }
+
+// SQLite skips U+FEFF between tokens; every other non-ASCII character is part
+// of an identifier.
+const SQL_SPACE_RE = /[ \t\n\f\r\uFEFF]/;
+const SQL_WORD_RE = /[A-Za-z0-9_$\u0080-\uFEFE\uFF00-\uFFFF]+/y;
+
+/**
+ * Splits SQL the way SQLite does, dropping whitespace and comments. SQLite
+ * accepts "x", [x], `x` and even 'x' as names, so all four are one token kind.
+ */
+function tokenizeSql(sql: string): SqlToken[] {
+  const tokens: SqlToken[] = [];
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    if (SQL_SPACE_RE.test(ch)) {
+      i++;
+    } else if (sql.startsWith("--", i)) {
+      const end = sql.indexOf("\n", i);
+      i = end === -1 ? sql.length : end + 1;
+    } else if (sql.startsWith("/*", i)) {
+      const end = sql.indexOf("*/", i + 2);
+      i = end === -1 ? sql.length : end + 2;
+    } else if (ch === "[") {
+      const end = sql.indexOf("]", i);
+      const stop = end === -1 ? sql.length : end;
+      tokens.push({ kind: "quoted", value: sql.slice(i + 1, stop) });
+      i = stop + 1;
+    } else if (ch === "'" || ch === '"' || ch === "`") {
+      let value = "";
+      i++;
+      while (i < sql.length) {
+        if (sql[i] !== ch) {
+          value += sql[i++];
+        } else if (sql[i + 1] === ch) {
+          value += ch;
+          i += 2;
+        } else {
+          break;
+        }
+      }
+      i++;
+      tokens.push({ kind: "quoted", value });
+    } else {
+      SQL_WORD_RE.lastIndex = i;
+      const word = SQL_WORD_RE.exec(sql)?.[0];
+      tokens.push(
+        word === undefined
+          ? { kind: "punctuation", value: ch }
+          : { kind: "word", value: word },
+      );
+      i += word?.length ?? 1;
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Tables that describe rows of every project and that a TEMP VIEW cannot shadow
+ * (reserved names) or that exist without being listed in sqlite_master.
+ */
+const UNSHADOWABLE_TABLE_RE =
+  /^(?:sqlite_sequence|sqlite_stat\d|sqlite_dbpage|dbstat)$/i;
 
 export function validateReadOnlySql(sql: string, filterByCwd: boolean): string {
   const trimmed = sql.trim().replace(/;+\s*$/, "");
@@ -255,12 +266,13 @@ export function validateReadOnlySql(sql: string, filterByCwd: boolean): string {
     throw new Error("SQL query cannot be empty.");
   }
 
-  const sanitized = stripSqlCommentsAndLiterals(trimmed);
-  if (sanitized.includes(";")) {
+  const tokens = tokenizeSql(trimmed);
+  if (tokens.some((t) => t.kind === "punctuation" && t.value === ";")) {
     throw new Error("Only a single read-only SQL statement is allowed.");
   }
 
-  const leadingKeyword = sanitized.trim().split(/\s+/)[0]?.toUpperCase() ?? "";
+  const leadingKeyword =
+    tokens[0]?.kind === "word" ? tokens[0].value.toUpperCase() : "";
   if (
     leadingKeyword !== "SELECT" &&
     leadingKeyword !== "WITH" &&
@@ -271,17 +283,55 @@ export function validateReadOnlySql(sql: string, filterByCwd: boolean): string {
     );
   }
 
-  if (/\b(ATTACH|DETACH|PRAGMA|VACUUM)\b/i.test(sanitized)) {
+  if (
+    tokens.some(
+      (t) =>
+        t.kind === "word" && /^(?:ATTACH|DETACH|PRAGMA|VACUUM)$/i.test(t.value),
+    )
+  ) {
     throw new Error("ATTACH, DETACH, PRAGMA, and VACUUM are not permitted.");
   }
 
-  if (filterByCwd && /\bmain\s*\./i.test(sanitized)) {
-    throw new Error(
-      "Qualifying tables with 'main.' is not permitted when session directory is scoped by cwd.",
-    );
+  if (filterByCwd) {
+    for (const [i, token] of tokens.entries()) {
+      if (token.kind === "punctuation") continue;
+      if (
+        token.value.toLowerCase() === "main" &&
+        tokens[i + 1]?.kind === "punctuation" &&
+        tokens[i + 1]?.value === "."
+      ) {
+        throw new Error(
+          "Qualifying tables with 'main.' is not permitted when session directory is scoped by cwd.",
+        );
+      }
+      if (UNSHADOWABLE_TABLE_RE.test(token.value)) {
+        throw new Error(
+          `'${token.value}' is not permitted when session directory is scoped by cwd.`,
+        );
+      }
+    }
   }
 
   return trimmed;
+}
+
+/**
+ * Hides every table other than sessions/messages (the FTS indexes and their
+ * shadow tables cover all projects) behind an empty TEMP VIEW of the same name.
+ */
+function shadowInternalTables(db: DatabaseSync): void {
+  const tables = db
+    .prepare(
+      `SELECT name FROM main.sqlite_master
+       WHERE type = 'table'
+         AND name NOT IN ('sessions', 'messages')
+         AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'`,
+    )
+    .all() as Array<{ name: string }>;
+  for (const { name } of tables) {
+    const quoted = name.replace(/"/g, '""');
+    db.exec(`CREATE TEMP VIEW "${quoted}" AS SELECT NULL AS hidden WHERE 0;`);
+  }
 }
 
 function escapeSqlLiteral(value: string): string {
@@ -317,7 +367,8 @@ export interface ReadOnlySqlOptions {
  *
  * When `scope.filterByCwd` is true (shared custom `--session-dir`), creates
  * temporary shadowing views over `sessions` and `messages` restricted to
- * `scope.cwd` before locking the connection with `PRAGMA query_only = ON`.
+ * `scope.cwd`, and hides all other tables, before locking the connection with
+ * `PRAGMA query_only = ON`.
  */
 export function executeReadOnlySql(
   scope: SessionScope,
@@ -355,6 +406,7 @@ export function executeReadOnlySql(
           JOIN main.sessions s ON s.path = m.session_path
           WHERE s.cwd = ${escapedCwd};
       `);
+      shadowInternalTables(roDb);
     }
     roDb.exec("PRAGMA query_only = ON;");
 

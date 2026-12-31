@@ -236,6 +236,55 @@ describe("db and indexer", () => {
     expect(() =>
       executeReadOnlySql(scopedA, "SELECT * FROM main.sessions"),
     ).toThrow(/main\./);
+    for (const name of [
+      '"main"',
+      "[main]",
+      "`main`",
+      "'main'",
+      "MAIN",
+      "main /* c */ ",
+      "\uFEFFmain",
+    ]) {
+      expect(
+        () => executeReadOnlySql(scopedA, `SELECT * FROM ${name}.sessions`),
+        name,
+      ).toThrow(/main\./);
+    }
+    // A quote inside a bracketed name must not hide the rest of the statement.
+    expect(() =>
+      executeReadOnlySql(
+        scopedA,
+        "SELECT 1 AS [a'], id FROM main.sessions --'",
+      ),
+    ).toThrow(/main\./);
+
+    // Tables covering every project reveal nothing about the others.
+    for (const table of ["sqlite_sequence", '"sqlite_sequence"', "dbstat"]) {
+      expect(
+        () => executeReadOnlySql(scopedA, `SELECT * FROM ${table}`),
+        table,
+      ).toThrow(/not permitted/);
+    }
+    for (const table of ["conversation_fts", "tools_fts_docsize"]) {
+      expect(
+        executeReadOnlySql(scopedA, `SELECT COUNT(*) AS n FROM ${table}`).rows,
+        table,
+      ).toEqual([{ n: 0 }]);
+    }
+    expect(() =>
+      executeReadOnlySql(
+        scopedA,
+        "SELECT rowid FROM conversation_fts WHERE tokens MATCH 'secret'",
+      ),
+    ).toThrow();
+
+    // Text that only mentions these names is still searchable.
+    expect(
+      executeReadOnlySql(
+        scopedA,
+        "SELECT COUNT(*) AS n FROM messages WHERE content LIKE '%main.sessions; PRAGMA%'",
+      ).rows,
+    ).toEqual([{ n: 0 }]);
 
     // Writes and multi-statement queries are rejected.
     expect(() => validateReadOnlySql("DELETE FROM sessions", false)).toThrow();
